@@ -172,19 +172,29 @@ impl PyAgent {
             func: func.clone(),
         };
 
-        self.inner.register_tool(Box::new(python_tool));
+        self.inner
+            .register_tool(Box::new(python_tool))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(func)
     }
     
     #[pyo3(signature = (rag_engine, collection, limit=3))]
-    pub fn add_rag_tool(&mut self, rag_engine: &PyRagEngine, collection: String, limit: usize) {
+    pub fn add_rag_tool(
+        &mut self,
+        rag_engine: &PyRagEngine,
+        collection: String,
+        limit: usize,
+    ) -> PyResult<()> {
         let tool = RagSearchTool::new(
-            rag_engine.embedder.clone(), 
-            rag_engine.vector_store.clone(), 
-            collection, 
-            limit
+            rag_engine.embedder.clone(),
+            rag_engine.vector_store.clone(),
+            collection,
+            limit,
         );
-        self.inner.register_tool(Box::new(tool));
+        self.inner
+            .register_tool(Box::new(tool))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(())
     }
 
     #[pyo3(signature = ())]

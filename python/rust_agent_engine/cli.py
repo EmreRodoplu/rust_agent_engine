@@ -1,22 +1,65 @@
-import typer
-import yaml
-import uvicorn
-from typing import Optional
-from pathlib import Path
-from rich import print
-from rich.table import Table
-from rich.console import Console
-from rich.prompt import Prompt
-from rich.progress import Progress, SpinnerColumn, TextColumn
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+import asyncio
 import datetime
-from .registry import load_custom_tools, _TOOL_REGISTRY
-from .parser import create_agent_from_yaml
-from .rag import RagEngine
+import logging
+import os
+import signal
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Optional, Tuple
+import typer
+import uvicorn
+import yaml
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+from rich import print
+from rich.console import Console
+from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.prompt import Prompt
+from rich.table import Table
+
+from .logging_config import setup_logging
 from .orchestrator import AgentOrchestrator
+from .parser import create_agent_from_yaml, load_yaml_config, validate_config_deep,get_or_create_rag_engine
+from .registry import _TOOL_REGISTRY, list_tools, load_custom_tools
 
 console = Console()
+logger = logging.getLogger("rust_agent_engine.cli")
+
+_API_EXECUTOR = ThreadPoolExecutor(max_workers=int(os.getenv("RUST_AGENT_API_WORKERS", "8")))
+
+
+def load_agent_runtime(
+    agent_name: str,
+    config: str,
+    tools_file: Optional[str] = None,
+    inject_scheduler: bool = True,
+) -> Tuple[object, AgentOrchestrator, str]:
+    """
+    Common bootstrap used by chat / serve / daemon.
+    Returns (agent, orchestrator, session_id).
+    """
+    if tools_file:
+        load_custom_tools(tools_file)
+
+    agent = create_agent_from_yaml(config, agent_name)
+    orchestrator = AgentOrchestrator(agent, inject_scheduler=inject_scheduler)
+
+    for tool_name, tool_func in _TOOL_REGISTRY.items():
+        orchestrator.register_background_tool(tool_name, tool_func)
+
+    session_id = "cli_session_001"
+    config_path = Path(config)
+    if config_path.exists():
+        with open(config_path, "r", encoding="utf-8") as f:
+            yaml_data = yaml.safe_load(f) or {}
+        for agent_data in yaml_data.get("agents", []):
+            if agent_data.get("name") == agent_name:
+                session_id = agent_data.get("session_id", session_id)
+                break
+
+    return agent, orchestrator, session_id
 
 
 app = typer.Typer(
@@ -116,26 +159,32 @@ def validate_config(
     config: str = typer.Option("agent_config.yml", "--config", "-c", help="YAML file to validate"),
     tools_file: Optional[str] = typer.Option("custom_tools.py", "--tools-file", "-t", help="Custom tools file")
 ):
-    """Validates the YAML file and tools for CI/CD without running them."""
+    """Deep-validates the YAML file and tools for CI/CD without running the agent."""
     print(f"[bold yellow]🔍 Validating: {config}[/bold yellow]")
-    
+
     try:
-        if tools_file:
-            load_custom_tools(tools_file)
-            print(f"[green]✓ Tool file ({tools_file}) is valid.[/green]")
-            
-        path = Path(config)
-        if not path.exists():
-            raise FileNotFoundError(f"The file '{config}' was not found.")
-            
-        with open(path, 'r', encoding='utf-8') as f:
-            data = yaml.safe_load(f)
-            
-        if "agents" not in data or not data["agents"]:
-            raise ValueError("The YAML file must define at least one agent under 'agents'.")
-            
+        tools_loaded = False
+        if tools_file and Path(tools_file).exists():
+            count = load_custom_tools(tools_file)
+            tools_loaded = True
+            print(f"[green]✓ Tool file ({tools_file}) loaded ({count} tool(s)).[/green]")
+            if count:
+                print(f"[dim]   Tools: {', '.join(list_tools())}[/dim]")
+        elif tools_file:
+            print(f"[bold yellow]Warning:[/bold yellow] tools file '{tools_file}' not found; skipping tool registry checks.")
+
+        data = load_yaml_config(config)
+        errors = validate_config_deep(data, tools_loaded=tools_loaded)
+        if errors:
+            print("[bold red]❌ Validation failed:[/bold red]")
+            for err in errors:
+                print(f"  - {err}")
+            raise typer.Exit(code=1)
+
         print("[bold green]✓ All configurations are valid (Pass).[/bold green]")
-        
+
+    except typer.Exit:
+        raise
     except Exception as e:
         print(f"[bold red]❌ Validation error:[/bold red] {str(e)}")
         raise typer.Exit(code=1)
@@ -145,39 +194,23 @@ def validate_config(
 def chat_mode(
     agent_name: str = typer.Option(..., "--agent", "-a", help="Name of the agent to chat with"),
     config: str = typer.Option("agent_config.yml", "--config", "-c", help="Configuration file"),
-    tools_file: Optional[str] = typer.Option("custom_tools.py", "--tools-file", "-t", help="Custom tools file")
+    tools_file: Optional[str] = typer.Option("custom_tools.py", "--tools-file", "-t", help="Custom tools file"),
 ):
     """Starts an interactive terminal chat with the specified agent."""
     if not Path(config).exists():
         console.print(f"[bold red]Error:[/bold red] '{config}' was not found. Please run 'rust-agent init'.")
         raise typer.Exit(code=1)
 
-    if tools_file:
-        load_custom_tools(tools_file)
-
     try:
         console.print("[bold yellow]⏳ Configuring the agent (Rust Core)...[/bold yellow]")
-        ajan = create_agent_from_yaml(config, agent_name) 
-        motor = AgentOrchestrator(ajan)
-        for tool_name, tool_func in _TOOL_REGISTRY.items():
-            motor.register_background_tool(tool_name, tool_func)
-
-        
-        with open(config, 'r', encoding='utf-8') as f:
-            yaml_data = yaml.safe_load(f)
-            
-        session_id = "cli_session_001" 
-        for agent_data in yaml_data.get("agents", []):
-            if agent_data.get("name") == agent_name:
-                
-                session_id = agent_data.get("session_id", "cli_session_001")
-                break
-
+        ajan, _motor, session_id = load_agent_runtime(agent_name, config, tools_file)
     except ValueError as ve:
-         console.print(f"[bold red]Error:[/bold red] {ve}")
-         raise typer.Exit(code=1)
+        console.print(f"[bold red]Error:[/bold red] {ve}")
+        raise typer.Exit(code=1)
     except Exception as e:
-        console.print(f"[bold red]Critical parser error:[/bold red] The agent could not be started.\nDetails: {str(e)}")
+        console.print(
+            f"[bold red]Critical parser error:[/bold red] The agent could not be started.\nDetails: {e}"
+        )
         raise typer.Exit(code=1)
 
     console.clear()
@@ -189,58 +222,55 @@ def chat_mode(
         try:
             user_input = Prompt.ask("\n[bold cyan]👨‍💻 You[/bold cyan]")
             if user_input.lower() in ["exit", "quit", "q"]:
-                console.print(f"[bold green]👋 Goodbye![/bold green]")
+                console.print("[bold green]👋 Goodbye![/bold green]")
                 break
             if not user_input.strip():
                 continue
 
             console.print("[dim]The agent is thinking...[/dim]")
-            
-            current_time_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            current_time_utc = datetime.datetime.now(datetime.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
             prompt = f"[SYSTEM_NOTE: Current UTC Time is {current_time_utc}]\n\n{user_input}"
-            
-            
             response = ajan.run(user_input=prompt, session_id=session_id)
-            
             console.print(f"[bold magenta]🤖 [{agent_name}]:[/bold magenta] {response}")
-
         except KeyboardInterrupt:
-             console.print(f"\n[bold green]👋 Chat ended (Ctrl+C).[/bold green]")
-             break
+            console.print("\n[bold green]👋 Chat ended (Ctrl+C).[/bold green]")
+            break
         except Exception as e:
-             console.print(f"[bold red]⚠️ Engine error (Rust Core):[/bold red] {str(e)}")
+            console.print(f"[bold red]⚠️ Engine error (Rust Core):[/bold red] {e}")
 
 
 @app.command(name="daemon")
 def start_daemon(
     agent_name: str = typer.Option(..., "--agent", "-a", help="Agent to run in the background"),
     config: str = typer.Option("agent_config.yml", "--config", "-c", help="Configuration file"),
-    tools_file: Optional[str] = typer.Option("custom_tools.py", "--tools-file", "-t", help="Custom tools file")
+    tools_file: Optional[str] = typer.Option("custom_tools.py", "--tools-file", "-t", help="Custom tools file"),
 ):
     """Runs the agent in the background for scheduled (cron) tasks."""
     print(f"[bold blue]🚀 Starting '{agent_name}' in daemon mode...[/bold blue]")
-    
-    if tools_file:
-        load_custom_tools(tools_file)
-        
-    try:
-        ajan = create_agent_from_yaml(config, agent_name)
-        motor = AgentOrchestrator(ajan)
-        for tool_name, tool_func in _TOOL_REGISTRY.items():
-            motor.register_background_tool(tool_name, tool_func)
-            
-        motor.start_background_engine()
-        
 
-        print("[bold green]✓ Agent loaded into memory. Waiting for background tasks (Cron).[/bold green]")
-        print("[dim]Press Ctrl+C to stop.[/dim]")
-        
-        import time
-        while True:
-            time.sleep(1) 
-            
-    except KeyboardInterrupt:
-        print("\n[bold yellow]🛑 Daemon stopped.[/bold yellow]")
+    stop_event = threading.Event()
+
+    def _handle_signal(signum, _frame):
+        logger.info("Received signal %s, shutting down daemon...", signum)
+        print("\n[bold yellow]🛑 Shutdown signal received...[/bold yellow]")
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    try:
+        _ajan, motor, _session_id = load_agent_runtime(agent_name, config, tools_file)
+        motor.start_background_engine()
+
+        print("[bold green]✓ Agent loaded into memory. Waiting for background tasks.[/bold green]")
+        print("[dim]Send SIGINT/SIGTERM (Ctrl+C) for graceful stop.[/dim]")
+
+        while not stop_event.is_set():
+            time.sleep(0.5)
+
+        print("[bold yellow]🛑 Daemon stopped gracefully.[/bold yellow]")
     except Exception as e:
         print(f"[bold red]Error:[/bold red] Daemon could not be started. {e}")
         raise typer.Exit(code=1)
@@ -252,52 +282,131 @@ def serve_api(
     config: str = typer.Option("agent_config.yml", "--config", "-c", help="Configuration file"),
     tools_file: str = typer.Option("custom_tools.py", "--tools-file", "-t", help="Custom tools file"),
     port: int = typer.Option(8000, "--port", "-p", help="FastAPI server port"),
-    host: str = typer.Option("0.0.0.0", "--host", help="Server host address")
+    host: str = typer.Option("0.0.0.0", "--host", help="Server host address"),
+    api_key: Optional[str] = typer.Option(
+        None,
+        "--api-key",
+        help="Required API key for /api/chat. Falls back to RUST_AGENT_API_KEY env var.",
+    ),
+    request_timeout: float = typer.Option(
+        120.0,
+        "--timeout",
+        help="Max seconds allowed for a single agent.run call",
+    ),
 ):
-    """Reads the YAML configuration and exposes the agent as a REST API via FastAPI."""
-    if tools_file:
-        load_custom_tools(tools_file)
+    """Exposes the agent as a REST API via FastAPI (non-blocking agent calls)."""
+    resolved_api_key = api_key or os.getenv("RUST_AGENT_API_KEY")
 
     try:
         print(f"[bold yellow]⏳ Preparing '{agent_name}' for FastAPI...[/bold yellow]")
-        ajan = create_agent_from_yaml(config, agent_name)
-        motor = AgentOrchestrator(ajan)
-        for tool_name, tool_func in _TOOL_REGISTRY.items():
-            motor.register_background_tool(tool_name, tool_func)
+        ajan, _motor, _default_session = load_agent_runtime(agent_name, config, tools_file)
     except Exception as e:
         print(f"[bold red]Critical error:[/bold red] The agent could not be started. Details: {e}")
         raise typer.Exit(code=1)
 
     api_app = FastAPI(
         title=f"{agent_name} API",
-        description="REST API automatically generated by Rust-Agent Engine.",
-        version="1.0.0"
+        description="REST API generated by Rust-Agent Engine.",
+        version="1.0.0",
     )
 
     class ChatRequest(BaseModel):
-        query: str
-        session_id: str
+        query: str = Field(..., min_length=1)
+        session_id: str = Field(..., min_length=1)
 
     class ChatResponse(BaseModel):
         response: str
         agent_name: str
 
+    async def verify_api_key(authorization: Optional[str] = Header(default=None)):
+        if not resolved_api_key:
+            return
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+        token = authorization.removeprefix("Bearer ").strip()
+        if token != resolved_api_key:
+            raise HTTPException(status_code=403, detail="Invalid API key")
+
+    def _run_agent_blocking(query: str, session_id: str) -> str:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prompt = f"[SYSTEM_NOTE: Current UTC Time is {now_utc}]\n\n{query}"
+        return ajan.run(user_input=prompt, session_id=session_id)
+
     @api_app.post("/api/chat", response_model=ChatResponse)
-    def chat_endpoint(request: ChatRequest):
+    async def chat_endpoint(
+        request: ChatRequest,
+        _: None = Depends(verify_api_key),
+    ):
+        loop = asyncio.get_running_loop()
         try:
-            su_an_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            zengin_prompt = f"[SYSTEM_NOTE: Current UTC Time is {su_an_utc}]\n\n{request.query}"
-            cevap = ajan.run(user_input=zengin_prompt, session_id=request.session_id)
+            cevap = await asyncio.wait_for(
+                loop.run_in_executor(
+                    _API_EXECUTOR,
+                    _run_agent_blocking,
+                    request.query,
+                    request.session_id,
+                ),
+                timeout=request_timeout,
+            )
             return ChatResponse(response=cevap, agent_name=agent_name)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=504,
+                detail=f"Agent run timed out after {request_timeout} seconds",
+            )
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Rust Core error: {str(e)}")
+            logger.exception("Agent run failed")
+            raise HTTPException(status_code=500, detail="Agent execution failed") from e
 
     @api_app.get("/api/health")
     async def health_check():
-        return {"status": "ok", "engine": "rust_agent_engine", "agent": agent_name}
+        """Liveness: process is up."""
+        return {
+            "status": "ok",
+            "engine": "rust_agent_engine",
+            "agent": agent_name,
+            "auth_enabled": bool(resolved_api_key),
+        }
+
+    @api_app.get("/api/ready")
+    async def readiness_check():
+        """
+        Readiness: agent is loaded and (best-effort) memory is reachable.
+        Returns 503 when not ready so orchestrators can gate traffic.
+        """
+        checks = {
+            "agent_loaded": ajan is not None,
+            "auth_configured": bool(resolved_api_key),
+        }
+        try:
+            sessions = ajan.get_active_sessions()
+            checks["memory_reachable"] = True
+            checks["active_sessions"] = len(sessions) if sessions is not None else 0
+        except Exception as e:
+            logger.warning("Readiness memory probe failed: %s", e)
+            checks["memory_reachable"] = False
+
+        ready = checks.get("agent_loaded") and checks.get("memory_reachable", False)
+        body = {
+            "status": "ready" if ready else "not_ready",
+            "engine": "rust_agent_engine",
+            "agent": agent_name,
+            "checks": checks,
+        }
+        if not ready:
+            raise HTTPException(status_code=503, detail=body)
+        return body
+
+    if not resolved_api_key:
+        print(
+            "[bold yellow]⚠️  API auth disabled (no --api-key / RUST_AGENT_API_KEY). "
+            "Do not expose this publicly.[/bold yellow]"
+        )
+    else:
+        print("[bold green]✓ API key auth enabled for /api/chat[/bold green]")
 
     print(f"[bold magenta]🌐 Starting FastAPI server at http://{host}:{port}...[/bold magenta]")
-    print(f"👉 [dim]API documentation (Swagger UI): http://{host}:{port}/docs[/dim]")
+    print(f"👉 [dim]Swagger UI: http://{host}:{port}/docs[/dim]")
     uvicorn.run(api_app, host=host, port=port, log_level="warning")
 
 
@@ -345,7 +454,7 @@ def rag_ingest(
                     break
 
     try:
-        rag_engine = RagEngine(api_key=rag_api_key, model=rag_model, base_url=rag_base_url, redis_vectorstore_url=redis_vectorstore_url)
+        rag_engine = get_or_create_rag_engine(model=rag_model,base_url=rag_base_url,api_key=rag_api_key,redis_vectorstore_url=redis_vectorstore_url,)
     except Exception as e:
         print(f"[bold red]Startup error (Rust Core):[/bold red] {e}")
         raise typer.Exit(code=1)
@@ -397,14 +506,9 @@ def rag_status(
                     break
 
     try:
-        rag_motoru = RagEngine(
-            api_key=rag_api_key, 
-            model=rag_model, 
-            base_url=rag_base_url, 
-            redis_vectorstore_url=redis_vectorstore_url
-        )
+        rag_engine = get_or_create_rag_engine(model=rag_model,base_url=rag_base_url,api_key=rag_api_key,redis_vectorstore_url=redis_vectorstore_url)
         
-        status = rag_motoru.get_collection_status(collection)
+        status = rag_engine.get_collection_status(collection)
         print(f"[bold green]✓ RAG engine is active.[/bold green]")
         print(f"👉 [bold cyan]{status}[/bold cyan]")
     except Exception as e:
@@ -439,14 +543,9 @@ def rag_drop(
                     break
 
     try:
-        rag_motoru = RagEngine(
-            api_key=rag_api_key, 
-            model=rag_model, 
-            base_url=rag_base_url, 
-            redis_vectorstore_url=redis_vectorstore_url
-        )
+        rag_engine = get_or_create_rag_engine(model=rag_model,base_url=rag_base_url,api_key=rag_api_key,redis_vectorstore_url=redis_vectorstore_url)
         
-        rag_motoru.drop_collection(collection)
+        rag_engine.drop_collection(collection)
     except Exception as e:
         print(f"[bold red]Error:[/bold red] The collection could not be deleted. {e}")
         raise typer.Exit(code=1)
@@ -531,18 +630,20 @@ def tools_list(
     try:
         load_custom_tools(tools_file)
         
-        if not _TOOL_REGISTRY:
+        names = list_tools()
+        if not names:
             print("[bold red]Warning:[/bold red] The file was loaded, but no functions marked with @tool were found.")
             raise typer.Exit(code=0)
 
         table = Table(title="Registered Tools")
         table.add_column("Tool Name", style="cyan", no_wrap=True)
         table.add_column("Description (Docstring)", style="green")
-        
-        for tool_name, function in _TOOL_REGISTRY.items():
+
+        for tool_name in names:
+            function = _TOOL_REGISTRY[tool_name]
             description = function.__doc__ or "No description provided."
             table.add_row(tool_name, description.strip())
-            
+
         print(table)
         
     except Exception as e:
@@ -551,7 +652,9 @@ def tools_list(
 
 
 def main():
+    setup_logging()
     app()
+
 
 if __name__ == "__main__":
     main()

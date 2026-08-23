@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::tools::Tool;
-use crate::error::Result; 
+use crate::error::Result;
 use crate::rag::{Embedder, VectorStore};
+use crate::tools::{Tool, ToolResult};
 
 pub struct RagSearchTool {
     embedder: Arc<dyn Embedder>,
@@ -55,30 +55,50 @@ impl Tool for RagSearchTool {
         })
     }
 
-    async fn execute(&self, args: Value) -> Result<String> {
+    async fn execute(&self, args: Value) -> Result<ToolResult> {
         let query = args["search_text"].as_str().unwrap_or("");
-        println!("\n[RUST RAG TOOL TRIGGERED] Target: '{}' | Query: {}", self.collection, query);
-        
+        println!(
+            "\n[RUST RAG TOOL TRIGGERED] Target: '{}' | Query: {}",
+            self.collection, query
+        );
+
         if query.trim().is_empty() {
-            return Ok("Please provide a valid search text.".to_string());
+            return Ok(ToolResult::err("Please provide a valid search text."));
         }
 
         let query_embedding = match self.embedder.embed_query(query).await {
             Ok(emb) => emb,
-            Err(e) => return Ok(format!("An error occurred while processing the query (embedding): {}", e)),
+            Err(e) => {
+                return Ok(ToolResult::err(format!(
+                    "An error occurred while processing the query (embedding): {}",
+                    e
+                )));
+            }
         };
 
-        let results = match self.vector_store.search(&self.collection, query_embedding, self.limit).await {
+        let results = match self
+            .vector_store
+            .search(&self.collection, query_embedding, self.limit)
+            .await
+        {
             Ok(res) => res,
-            Err(e) => return Ok(format!("An error occurred while searching the database: {}", e)),
+            Err(e) => {
+                return Ok(ToolResult::err(format!(
+                    "An error occurred while searching the database: {}",
+                    e
+                )));
+            }
         };
 
         if results.is_empty() {
-            return Ok("No relevant documents were found in the search results.".to_string());
+            return Ok(ToolResult::ok(
+                "No relevant documents were found in the search results.",
+            ));
         }
 
-        let mut formatted_response = String::from("Here are the most relevant text chunks found in the knowledge base:\n\n");
-        
+        let mut formatted_response =
+            String::from("Here are the most relevant text chunks found in the knowledge base:\n\n");
+
         for (i, res) in results.iter().enumerate() {
             formatted_response.push_str(&format!(
                 "--- SECTION {} (Similarity Score: {:.2}) ---\n{}\n\n",
@@ -88,6 +108,6 @@ impl Tool for RagSearchTool {
             ));
         }
 
-        Ok(formatted_response)
+        Ok(ToolResult::ok(formatted_response))
     }
 }

@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::time::Duration;
+
 use crate::error::{AgentError, Result};
-use crate::tools::Tool;
+use crate::tools::{Tool, ToolResult};
 
 pub struct ToolPool {
     tools: HashMap<String, Box<dyn Tool>>,
@@ -37,12 +39,40 @@ impl ToolPool {
         self.cached_schemas.clone()
     }
 
-    pub async fn execute_tool(&self, name: &str, args: Value) -> Result<String> {
+    pub fn timeout_for(&self, name: &str) -> Duration {
+        self.tools
+            .get(name)
+            .map(|t| t.timeout())
+            .unwrap_or_else(|| Duration::from_secs(30))
+    }
+
+    pub fn is_concurrency_safe(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .map(|t| t.is_concurrency_safe())
+            .unwrap_or(true)
+    }
+
+    pub async fn execute_tool(&self, name: &str, args: Value) -> Result<ToolResult> {
         let tool = self
             .tools
             .get(name)
             .ok_or_else(|| AgentError::ToolNotFound(name.to_string()))?;
 
-        tool.execute(args).await
+        let timeout = tool.timeout();
+        match tokio::time::timeout(timeout, tool.execute(args)).await {
+            Ok(result) => result,
+            Err(_) => Ok(ToolResult::err(format!(
+                "ERROR: Tool '{}' timed out after {} seconds.",
+                name,
+                timeout.as_secs()
+            ))),
+        }
+    }
+}
+
+impl Default for ToolPool {
+    fn default() -> Self {
+        Self::new()
     }
 }

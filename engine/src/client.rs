@@ -68,7 +68,7 @@ impl LLMConfig {
 pub struct LLMClient {
     http_client: Client,
     config: LLMConfig,
-    semaphore: Arc<Semaphore>, 
+    semaphore: Arc<Semaphore>,
 }
 
 impl LLMClient {
@@ -79,7 +79,20 @@ impl LLMClient {
                 .build()
                 .unwrap_or_else(|_| Client::new()),
             config,
-            semaphore: Arc::new(Semaphore::new(50)), 
+            semaphore: Arc::new(Semaphore::new(50)),
+        }
+    }
+
+    fn map_http_error(&self, status: reqwest::StatusCode, body: String) -> AgentError {
+        let code = status.as_u16();
+        match code {
+            401 | 403 => AgentError::AuthError,
+            429 => AgentError::RateLimited,
+            _ => AgentError::ProviderError {
+                provider: self.config.provider.clone(),
+                status: code,
+                message: body,
+            },
         }
     }
 
@@ -112,7 +125,7 @@ impl LLMClient {
 
         loop {
             attempt += 1;
-            
+
             let mut request_builder = self.http_client.post(&self.config.base_url);
             if let Some(key) = &self.config.api_key {
                 request_builder = request_builder.bearer_auth(key);
@@ -125,24 +138,27 @@ impl LLMClient {
                             .map_err(|e| AgentError::InternalError(e.to_string()))?;
                         return Ok(response_json);
                     }
-                    
+
                     let status = response.status();
                     if status.as_u16() == 429 || status.is_server_error() {
                         if attempt >= max_attempts {
                             let err_msg = response.text().await.unwrap_or_default();
-                            return Err(AgentError::InternalError(format!("API Error [{}]: {}", status, err_msg)));
+                            return Err(self.map_http_error(status, err_msg));
                         }
-                        println!("[Warning] API Rate Limit hit ({}). Retrying in {} ms...", status, backoff_ms);
+                        println!(
+                            "[Warning] API retryable status ({}). Retrying in {} ms...",
+                            status, backoff_ms
+                        );
                         sleep(TokioDuration::from_millis(backoff_ms)).await;
                         backoff_ms *= 2;
                         continue;
-                    } 
+                    }
                     let err_msg = response.text().await.unwrap_or_default();
-                    return Err(AgentError::InternalError(format!("API Error [{}]: {}", status, err_msg)));
+                    return Err(self.map_http_error(status, err_msg));
                 }
                 Err(e) => {
                     if attempt >= max_attempts {
-                        return Err(AgentError::InternalError(format!("Network Error: {}", e)));
+                        return Err(AgentError::ApiError(e));
                     }
                     println!("[Warning] Network error: {}. Retrying in {} ms...", e, backoff_ms);
                     sleep(TokioDuration::from_millis(backoff_ms)).await;
@@ -158,7 +174,6 @@ impl LLMClient {
         messages: Vec<crate::memory::Message>,
         tools_schema: Option<Vec<Value>>,
     ) -> Result<Value> {
-        
         let system_prompt = messages
             .iter()
             .filter(|m| m.role == Role::System)
@@ -212,7 +227,7 @@ impl LLMClient {
 
         loop {
             attempt += 1;
-            
+
             let mut request_builder = self
                 .http_client
                 .post(&self.config.base_url)
@@ -229,25 +244,28 @@ impl LLMClient {
                             .map_err(|e| AgentError::InternalError(e.to_string()))?;
                         return Ok(response_json);
                     }
-                    
+
                     let status = response.status();
                     if status.as_u16() == 429 || status.is_server_error() {
                         if attempt >= max_attempts {
                             let err_msg = response.text().await.unwrap_or_default();
-                            return Err(AgentError::InternalError(format!("Anthropic API error [{}]: {}", status, err_msg)));
+                            return Err(self.map_http_error(status, err_msg));
                         }
-                        println!("[Warning] Anthropic Rate Limit hit ({}). Retrying in {} ms...", status, backoff_ms);
+                        println!(
+                            "[Warning] Anthropic retryable status ({}). Retrying in {} ms...",
+                            status, backoff_ms
+                        );
                         sleep(TokioDuration::from_millis(backoff_ms)).await;
                         backoff_ms *= 2;
                         continue;
-                    } 
-                    
+                    }
+
                     let err_msg = response.text().await.unwrap_or_default();
-                    return Err(AgentError::InternalError(format!("Anthropic API error [{}]: {}", status, err_msg)));
+                    return Err(self.map_http_error(status, err_msg));
                 }
                 Err(e) => {
                     if attempt >= max_attempts {
-                        return Err(AgentError::InternalError(format!("Network Error: {}", e)));
+                        return Err(AgentError::ApiError(e));
                     }
                     println!("[Warning] Network error: {}. Retrying in {} ms...", e, backoff_ms);
                     sleep(TokioDuration::from_millis(backoff_ms)).await;
@@ -288,10 +306,10 @@ impl LLMClient {
         let max_attempts = 3;
         let mut backoff_ms = 1500;
         let mut attempt = 0;
-        
+
         let response = loop {
             attempt += 1;
-            
+
             let mut request_builder = self.http_client.post(&self.config.base_url);
             if let Some(key) = &self.config.api_key {
                 request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
@@ -302,25 +320,28 @@ impl LLMClient {
                     if resp.status().is_success() {
                         break resp;
                     }
-                    
+
                     let status = resp.status();
                     if status.as_u16() == 429 || status.is_server_error() {
                         if attempt >= max_attempts {
                             let err_msg = resp.text().await.unwrap_or_default();
-                            return Err(AgentError::InternalError(format!("API Error [{}]: {}", status, err_msg)));
+                            return Err(self.map_http_error(status, err_msg));
                         }
-                        println!("[Warning] Stream API Rate Limit hit ({}). Retrying in {} ms...", status, backoff_ms);
+                        println!(
+                            "[Warning] Stream API retryable status ({}). Retrying in {} ms...",
+                            status, backoff_ms
+                        );
                         sleep(TokioDuration::from_millis(backoff_ms)).await;
                         backoff_ms *= 2;
                         continue;
-                    } 
-                    
+                    }
+
                     let err_msg = resp.text().await.unwrap_or_default();
-                    return Err(AgentError::InternalError(format!("API Error [{}]: {}", status, err_msg)));
+                    return Err(self.map_http_error(status, err_msg));
                 }
                 Err(e) => {
                     if attempt >= max_attempts {
-                        return Err(AgentError::InternalError(format!("Network Error: {}", e)));
+                        return Err(AgentError::ApiError(e));
                     }
                     println!("[Warning] Stream Network error: {}. Retrying in {} ms...", e, backoff_ms);
                     sleep(TokioDuration::from_millis(backoff_ms)).await;
