@@ -11,6 +11,7 @@ mod utils;
 mod schedule;
 mod runtime;
 mod lifecycle;
+mod guard;
 
 const DEFAULT_LOG_FILTER: &str = "warn";
 

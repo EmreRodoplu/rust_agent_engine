@@ -135,6 +135,48 @@ This is one of the main strengths of the library: your Python code can become ca
 - Tool names must match `^[a-zA-Z0-9_-]{1,64}$`. `timeout` is in seconds (default 30); `concurrency_safe=False` runs a tool one call at a time.
 - Register tools before the first `run()`; registering while a run of the same agent is in progress raises `RuntimeError`.
 
+### Tool-call guard and tracing
+
+A guard sees every tool call the model requested **before** it runs and can block it; a trace callback receives every step of a run (exactly what was sent to the model, its answer, guard decisions, tool results), e.g. to export agent traces for later analysis.
+
+```python
+import json
+from rust_agent_engine import Agent, LLMConfig
+
+config = LLMConfig(
+    model="gpt-4o-mini",
+    base_url="https://api.openai.com/v1/chat/completions",
+    api_key="YOUR_API_KEY",
+)
+
+agent = Agent(name="GuardedAgent", system_prompt="You manage files.", config=config)
+
+@agent.register_tool
+def delete_file(path: str) -> str:
+    """Deletes a file."""
+    return f"{path} deleted"
+
+def guard(request: dict):
+    if request["arguments"].get("path", "").startswith("/etc"):
+        return "deleting system files is not allowed"  # a str blocks the call
+    # Non-standard fields of the LLM response, e.g. signals of a local inference server.
+    entropy = request["metadata"].get("tool_signals", {}).get("entropy", 0.0)
+    if entropy > 1.0:
+        return f"the model is unsure about this tool choice (entropy {entropy:.2f})"
+    return None  # None / True runs the call
+
+agent.set_tool_guard(guard)
+
+with open("trace.jsonl", "a") as trace:
+    agent.set_trace_callback(lambda event: trace.write(json.dumps(event) + "\n"))
+    print(agent.run(user_input="Delete /etc/hosts", session_id="demo"))
+    agent.set_trace_callback(None)
+```
+
+- The guard gets `session_id`, `step`, `call_id`, `tool_name`, `arguments` (a dict) and `metadata` (`{}` unless the server added extra top-level fields to its response). Return `None`/`True` to run the call, `False` or a reason (`str`) to block it; any other value or an exception blocks it too (fail closed).
+- A blocked call is not executed: the model receives a tool result with the reason and can choose another tool or answer directly. Three blocked steps in a row end the run.
+- Trace events: `llm_response`, `guard_decision` and `tool_result` (see the docstring of `set_trace_callback`). The callback runs synchronously during the run, so keep it fast.
+
 ### RAG example
 
 RAG is useful when the agent needs to answer based on documents or a knowledge base instead of only the model context.

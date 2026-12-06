@@ -752,6 +752,8 @@ EXPECTED_SIGNATURES = {
     "Agent.register_tool": "($self, func, name=None, *, timeout=None, concurrency_safe=None)",
     "Agent.add_rag_tool": "($self, rag_engine, collection, limit=3)",
     "Agent.get_active_sessions": "($self)",
+    "Agent.set_tool_guard": "($self, guard)",
+    "Agent.set_trace_callback": "($self, callback)",
     "AgentMemory.in_memory": "()",
     "AgentMemory.redis": "(redis_url, ttl_seconds=None)",
     "LLMConfig": "(model, api_key=None, provider=None, base_url=None)",

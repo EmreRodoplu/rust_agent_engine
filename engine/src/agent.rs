@@ -7,6 +7,7 @@ use tokio::sync::{OwnedMutexGuard, RwLock};
 
 use crate::client::{LLMClient, LLMConfig};
 use crate::error::{AgentError, Result};
+use crate::guard::{ToolCallDecision, ToolCallGuard, ToolCallRequest, TraceSink};
 use crate::memory::{sanitize_history, AgentMemory, Message, Role};
 use crate::pool::ToolPool;
 use crate::tools::ToolResult;
@@ -29,6 +30,8 @@ pub struct AgentState {
     pub final_answer: Option<String>,
     pub last_error: Option<AgentError>,
     pub pending_tool_calls: Vec<Value>,
+    /// Non-standard fields of the last LLM response (see `guard`); empty object if none.
+    pub last_response_metadata: Value,
     pub started_at: Instant,
     pub max_wall_time: Option<Duration>,
     cancel: Option<CancelFlag>,
@@ -51,6 +54,7 @@ impl AgentState {
             final_answer: None,
             last_error: None,
             pending_tool_calls: Vec::new(),
+            last_response_metadata: json!({}),
             started_at: Instant::now(),
             max_wall_time,
             cancel: None,
@@ -174,6 +178,8 @@ pub struct Agent {
     tools: Option<Arc<RwLock<ToolPool>>>,
     pub memory: Arc<dyn AgentMemory>,
     session_lock_timeout: Duration,
+    tool_call_guard: Option<Arc<dyn ToolCallGuard>>,
+    trace_sink: Option<Arc<dyn TraceSink>>,
 }
 
 impl Agent {
@@ -190,6 +196,26 @@ impl Agent {
             tools: None,
             memory,
             session_lock_timeout: DEFAULT_SESSION_LOCK_TIMEOUT,
+            tool_call_guard: None,
+            trace_sink: None,
+        }
+    }
+
+    /// Asked about every tool call before it runs (see [`crate::guard`]). `None`
+    /// removes the guard.
+    pub fn set_tool_call_guard(&mut self, guard: Option<Arc<dyn ToolCallGuard>>) {
+        self.tool_call_guard = guard;
+    }
+
+    /// Receives one JSON event per step of every run (see [`crate::guard::TraceSink`]).
+    /// `None` removes the sink.
+    pub fn set_trace_sink(&mut self, sink: Option<Arc<dyn TraceSink>>) {
+        self.trace_sink = sink;
+    }
+
+    fn trace(&self, event: Value) {
+        if let Some(sink) = &self.trace_sink {
+            sink.record(event);
         }
     }
 
@@ -435,9 +461,22 @@ impl Agent {
         current_messages.extend(state.unpersisted.iter().cloned());
         current_messages.extend(state.transient_warnings.iter().cloned());
 
+        // Only cloned when someone records them.
+        let traced_request = self.trace_sink.as_ref().map(|_| {
+            (
+                json!(current_messages),
+                json!(schemas
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|s| s["function"]["name"].clone())
+                    .collect::<Vec<Value>>()),
+            )
+        });
+
         let request = self
             .client
-            .send_stream_request(current_messages, schemas, callback);
+            .send_stream_request_with_metadata(current_messages, schemas, callback);
         let response = match state.remaining_wall_time() {
             Some(remaining) => match tokio::time::timeout(remaining, request).await {
                 Ok(response) => response,
@@ -450,8 +489,8 @@ impl Agent {
             None => request.await,
         };
 
-        let mut response_msg = match response {
-            Ok(msg) => msg,
+        let (mut response_msg, metadata) = match response {
+            Ok(answer) => answer,
             Err(e) => {
                 if e.is_healable_tool_format_error() {
                     tracing::warn!(
@@ -483,6 +522,18 @@ impl Agent {
         };
 
         normalize_tool_calls(&mut response_msg);
+        if let Some((messages, tools)) = traced_request {
+            self.trace(json!({
+                "event": "llm_response",
+                "session_id": state.session_id,
+                "step": state.step,
+                "request_messages": messages,
+                "tools": tools,
+                "response": response_msg,
+                "metadata": metadata,
+            }));
+        }
+        state.last_response_metadata = metadata;
 
         // The LLM answered: now the turn becomes part of the history.
         for msg in std::mem::take(&mut state.unpersisted) {
@@ -540,7 +591,25 @@ impl Agent {
             }
         };
 
-        let calls = std::mem::take(&mut state.pending_tool_calls);
+        let requested = std::mem::take(&mut state.pending_tool_calls);
+        let mut has_error_in_this_step = false;
+
+        let mut calls = Vec::with_capacity(requested.len());
+        for tc in requested {
+            match self.check_tool_call(state, &tc).await {
+                ToolCallDecision::Allow => calls.push(tc),
+                ToolCallDecision::Block(reason) => {
+                    let (call_id, name, _) = tool_call_parts(&tc);
+                    has_error_in_this_step = true;
+                    let result = ToolResult::err(format!(
+                        "ERROR: Tool '{}' was NOT executed: it was blocked by the tool-call guard ({}). Do not repeat the same call; choose another tool, ask the user, or answer without it.",
+                        name, reason
+                    ));
+                    self.write_tool_observation(&state.session_id, call_id, result)
+                        .await?;
+                }
+            }
+        }
 
         let mut parallel_calls = Vec::new();
         let mut sequential_calls = Vec::new();
@@ -555,8 +624,6 @@ impl Agent {
                 }
             }
         }
-
-        let mut has_error_in_this_step = false;
 
         let mut handles = Vec::new();
         for tc in parallel_calls {
@@ -627,6 +694,46 @@ impl Agent {
         Ok(())
     }
 
+    // No guard: every call is allowed.
+    async fn check_tool_call(&self, state: &AgentState, tc: &Value) -> ToolCallDecision {
+        let Some(guard) = &self.tool_call_guard else {
+            return ToolCallDecision::Allow;
+        };
+        let (call_id, tool_name, arguments) = tool_call_parts(tc);
+        let request = ToolCallRequest {
+            session_id: state.session_id.clone(),
+            step: state.step,
+            call_id,
+            tool_name,
+            arguments,
+            response_metadata: state.last_response_metadata.clone(),
+        };
+        let decision = guard.check(&request).await;
+        let (verdict, reason) = match &decision {
+            ToolCallDecision::Allow => ("allow", None),
+            ToolCallDecision::Block(reason) => ("block", Some(reason.as_str())),
+        };
+        if verdict == "block" {
+            tracing::info!(
+                "Agent '{}': tool call '{}' ({}) blocked by the guard: {}",
+                self.name,
+                request.tool_name,
+                request.call_id,
+                reason.unwrap_or_default()
+            );
+        }
+        self.trace(json!({
+            "event": "guard_decision",
+            "session_id": request.session_id,
+            "step": request.step,
+            "call_id": request.call_id,
+            "tool_name": request.tool_name,
+            "decision": verdict,
+            "reason": reason,
+        }));
+        decision
+    }
+
     async fn execute_one_tool(
         pool_arc: Arc<RwLock<ToolPool>>,
         name: String,
@@ -664,6 +771,13 @@ impl Agent {
         call_id: String,
         tool_result: ToolResult,
     ) -> Result<()> {
+        self.trace(json!({
+            "event": "tool_result",
+            "session_id": session_id,
+            "call_id": call_id,
+            "is_error": tool_result.is_error,
+            "output": tool_result.output,
+        }));
         self.memory
             .add_message(
                 session_id,
@@ -850,6 +964,158 @@ mod tests {
             registry.map.len(),
             live
         );
+    }
+
+    // ---------- tool-call guard, response metadata and trace (crate::guard) ----------
+
+    struct RecordingGuard {
+        block: bool,
+        seen: std::sync::Mutex<Vec<ToolCallRequest>>,
+    }
+
+    #[async_trait]
+    impl ToolCallGuard for RecordingGuard {
+        async fn check(&self, request: &ToolCallRequest) -> ToolCallDecision {
+            self.seen.lock().unwrap().push(request.clone());
+            if self.block {
+                ToolCallDecision::Block("entropy too high".into())
+            } else {
+                ToolCallDecision::Allow
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct VecSink(std::sync::Mutex<Vec<Value>>);
+
+    impl TraceSink for VecSink {
+        fn record(&self, event: Value) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    // A tool call whose SSE events carry a non-standard top-level field, like a local
+    // inference server that reports internal signals.
+    fn tool_call_with_signals(id: &str, name: &str, signals: Value) -> MockResponse {
+        crate::client::mock_llm::raw(
+            200,
+            &crate::client::mock_llm::sse(&[
+                json!({"id": "chunk-1", "model": "m", "choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": "{}"}}
+                ]}}]}),
+                json!({"id": "chunk-1", "choices": [{"delta": {}, "finish_reason": "tool_calls"}], "tool_signals": signals}),
+            ]),
+        )
+    }
+
+    fn guarded_agent(mock: &MockLlm, memory: Arc<dyn AgentMemory>, guard: Arc<RecordingGuard>, calls: Arc<AtomicUsize>) -> Agent {
+        let mut agent = agent_for(mock, "SYS", memory);
+        agent
+            .register_tool(Box::new(CountingTool { calls, sleep: Duration::ZERO }))
+            .unwrap();
+        agent.set_tool_call_guard(Some(guard));
+        agent
+    }
+
+    #[tokio::test]
+    async fn blocked_tool_call_is_not_executed_and_the_model_is_told_why() {
+        let mock = spawn_mock(vec![
+            tool_call_with_signals("call_1", "get_time", json!({"entropy": 1.7})),
+            answer("Saati bilemiyorum."),
+        ])
+        .await;
+        let memory = Arc::new(InMemoryHistory::new());
+        let guard = Arc::new(RecordingGuard { block: true, seen: Default::default() });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = guarded_agent(&mock, memory.clone(), guard.clone(), calls.clone());
+
+        let out = agent.run_with_stream("s", "saat kaç?", None, 5).await.unwrap();
+        assert_eq!(out, "Saati bilemiyorum.");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a blocked tool must never run");
+
+        // The guard saw the call together with the server's extra fields only.
+        let seen = guard.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].tool_name, "get_time");
+        assert_eq!(seen[0].call_id, "call_1");
+        assert_eq!(seen[0].step, 0);
+        assert_eq!(seen[0].response_metadata, json!({"tool_signals": {"entropy": 1.7}}));
+
+        // The history stays valid: the tool_calls message is answered by an observation.
+        let history = memory.get_history("s").await.unwrap();
+        assert_eq!(
+            roles(&history),
+            vec![Role::System, Role::User, Role::Assistant, Role::Tool, Role::Assistant]
+        );
+        assert_eq!(history[3].tool_call_id.as_deref(), Some("call_1"));
+        let observation = history[3].content.as_deref().unwrap();
+        assert!(observation.contains("NOT executed") && observation.contains("entropy too high"), "{}", observation);
+        assert_eq!(sent_roles(&mock.requests()[1]), vec!["system", "user", "assistant", "tool"]);
+    }
+
+    #[tokio::test]
+    async fn allowed_tool_call_runs_normally() {
+        let mock = spawn_mock(vec![tool_call("call_1", "get_time", "{}"), answer("Saat 12:00")]).await;
+        let memory = Arc::new(InMemoryHistory::new());
+        let guard = Arc::new(RecordingGuard { block: false, seen: Default::default() });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = guarded_agent(&mock, memory.clone(), guard.clone(), calls.clone());
+
+        let out = agent.run_with_stream("s", "saat kaç?", None, 5).await.unwrap();
+        assert_eq!(out, "Saat 12:00");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Plain OpenAI chunks carry no metadata.
+        assert_eq!(guard.seen.lock().unwrap()[0].response_metadata, json!({}));
+    }
+
+    #[tokio::test]
+    async fn repeatedly_blocked_calls_end_the_run_instead_of_looping() {
+        let mock = spawn_mock(vec![tool_call("call_1", "get_time", "{}")]).await;
+        let memory = Arc::new(InMemoryHistory::new());
+        let guard = Arc::new(RecordingGuard { block: true, seen: Default::default() });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = guarded_agent(&mock, memory, guard.clone(), calls.clone());
+
+        let err = agent.run_with_stream("s", "saat kaç?", None, 10).await.unwrap_err();
+        assert!(matches!(err, AgentError::ToolValidation(_)), "{:?}", err);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(guard.seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn trace_records_every_step_of_a_run() {
+        let mock = spawn_mock(vec![
+            tool_call_with_signals("call_1", "get_time", json!({"entropy": 0.1})),
+            answer("Saat 12:00"),
+        ])
+        .await;
+        let memory = Arc::new(InMemoryHistory::new());
+        let guard = Arc::new(RecordingGuard { block: false, seen: Default::default() });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = guarded_agent(&mock, memory, guard, calls);
+        let sink = Arc::new(VecSink::default());
+        agent.set_trace_sink(Some(sink.clone()));
+
+        agent.run_with_stream("s", "saat kaç?", None, 5).await.unwrap();
+
+        let events = sink.0.lock().unwrap();
+        let kinds: Vec<&str> = events.iter().map(|e| e["event"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["llm_response", "guard_decision", "tool_result", "llm_response"]);
+
+        let first = &events[0];
+        assert_eq!(first["step"], json!(0));
+        assert_eq!(first["tools"], json!(["get_time"]));
+        assert_eq!(first["metadata"], json!({"tool_signals": {"entropy": 0.1}}));
+        assert_eq!(first["response"]["tool_calls"][0]["function"]["name"], json!("get_time"));
+        // exactly the messages of the request
+        assert_eq!(first["request_messages"], mock.requests()[0]["messages"]);
+
+        assert_eq!(events[1]["decision"], json!("allow"));
+        assert_eq!(events[1]["reason"], Value::Null);
+        assert_eq!(events[2]["call_id"], json!("call_1"));
+        assert_eq!(events[2]["is_error"], json!(false));
+        assert_eq!(events[3]["step"], json!(1));
+        assert_eq!(events[3]["metadata"], json!({}));
     }
 
     // ---------- agent loop against the local mock LLM server (client::mock_llm; no network, no Redis) ----------

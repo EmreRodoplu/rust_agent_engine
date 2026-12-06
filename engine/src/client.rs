@@ -346,6 +346,24 @@ impl LLMClient {
         schemas: Option<Vec<serde_json::Value>>,
         callback: &Option<Box<dyn Fn(String) + Send + Sync>>,
     ) -> crate::error::Result<crate::memory::Message> {
+        self.send_stream_request_with_metadata(messages, schemas, callback)
+            .await
+            .map(|(message, _)| message)
+    }
+
+    /// Like [`send_stream_request`](Self::send_stream_request), but also returns the
+    /// response METADATA: every top-level field of the response (of its SSE events, or
+    /// of a non-stream JSON body) that is not part of the OpenAI chat-completion format,
+    /// as one JSON object (empty when there is none). A later event overwrites a field
+    /// of an earlier one. This is how a local inference server hands extra signals
+    /// (e.g. the uncertainty of a tool choice) to a [`crate::guard::ToolCallGuard`].
+    /// Always empty for the Anthropic wire format.
+    pub async fn send_stream_request_with_metadata(
+        &self,
+        messages: Vec<crate::memory::Message>,
+        schemas: Option<Vec<serde_json::Value>>,
+        callback: &Option<Box<dyn Fn(String) + Send + Sync>>,
+    ) -> crate::error::Result<(crate::memory::Message, Value)> {
         if self.config.provider == "anthropic" {
             // No SSE support for the Anthropic wire format yet: run the non-stream request
             // and hand the finished text to the callback in one piece.
@@ -356,7 +374,7 @@ impl LLMClient {
                     cb(text.clone());
                 }
             }
-            return Ok(message);
+            return Ok((message, Value::Object(Default::default())));
         }
 
         let body = build_chat_payload(&self.config.model, &messages, schemas.as_deref(), true);
@@ -444,7 +462,7 @@ impl LLMClient {
         if let (Some(cb), Some(text)) = (callback, outcome.undelivered_text) {
             cb(text);
         }
-        Ok(outcome.message)
+        Ok((outcome.message, Value::Object(outcome.metadata)))
     }
 }
 
@@ -809,6 +827,30 @@ fn message_from_anthropic_response(raw: &Value) -> Result<Message> {
     }
 }
 
+// Top-level fields of an OpenAI chat-completion response / chunk. Everything else is
+// provider- or server-specific metadata.
+const STANDARD_RESPONSE_FIELDS: &[&str] = &[
+    "id",
+    "object",
+    "created",
+    "model",
+    "choices",
+    "usage",
+    "system_fingerprint",
+    "service_tier",
+    "error",
+];
+
+fn collect_metadata(json: &Value, into: &mut serde_json::Map<String, Value>) {
+    if let Some(object) = json.as_object() {
+        for (key, value) in object {
+            if !STANDARD_RESPONSE_FIELDS.contains(&key.as_str()) {
+                into.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 // Splits the byte stream into lines; a multi-byte character can never be torn apart
 // because the split happens on b'\n' only.
 #[derive(Default)]
@@ -869,6 +911,8 @@ impl ToolCallDraft {
 
 struct StreamOutcome {
     message: Message,
+    // Non-standard top-level fields of the response (see `collect_metadata`).
+    metadata: serde_json::Map<String, Value>,
     // Text that was NOT forwarded to the stream callback yet (non-SSE fallback).
     undelivered_text: Option<String>,
 }
@@ -885,6 +929,7 @@ struct StreamAccumulator {
     error_event_pending: bool,
     // Lines of a body that is not SSE at all (plain JSON answer / error).
     non_sse_body: String,
+    metadata: serde_json::Map<String, Value>,
 }
 
 impl StreamAccumulator {
@@ -976,6 +1021,7 @@ impl StreamAccumulator {
         }
 
         self.data_events += 1;
+        collect_metadata(json, &mut self.metadata);
 
         let Some(choice) = json.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first()) else {
             return Ok(None);
@@ -1127,6 +1173,7 @@ impl StreamAccumulator {
                     tool_calls: Some(json!(tc_json)),
                     tool_call_id: None,
                 },
+                metadata: self.metadata,
                 undelivered_text: None,
             });
         }
@@ -1152,6 +1199,7 @@ impl StreamAccumulator {
                 tool_calls: None,
                 tool_call_id: None,
             },
+            metadata: self.metadata,
             undelivered_text: None,
         })
     }
@@ -1187,8 +1235,11 @@ impl StreamAccumulator {
             ));
         }
         let undelivered_text = message.content.clone().filter(|c| !c.is_empty());
+        let mut metadata = serde_json::Map::new();
+        collect_metadata(&json, &mut metadata);
         Ok(StreamOutcome {
             message,
+            metadata,
             undelivered_text,
         })
     }
@@ -1901,6 +1952,25 @@ mod tests {
         let api_error = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
         assert!(message_from_anthropic_response(&api_error).is_err());
         assert!(message_from_anthropic_response(&json!({"foo": 1})).is_err());
+    }
+
+    #[test]
+    fn non_standard_top_level_fields_become_metadata() {
+        // SSE: fields of all events are merged, later events win; standard fields are dropped.
+        let mut acc = StreamAccumulator::default();
+        acc.feed_line(r#"data: {"id":"a","model":"m","choices":[{"delta":{"content":"Hi"}}],"x_server":{"v":1}}"#).unwrap();
+        acc.feed_line(r#"data: {"id":"a","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":3},"x_server":{"v":2},"tool_signals":{"entropy":0.5}}"#).unwrap();
+        let outcome = acc.finish().unwrap();
+        assert_eq!(
+            Value::Object(outcome.metadata),
+            json!({"x_server": {"v": 2}, "tool_signals": {"entropy": 0.5}})
+        );
+
+        // A server that ignores `stream: true` and sends one JSON body.
+        let mut acc = StreamAccumulator::default();
+        acc.feed_line(r#"{"id":"b","choices":[{"message":{"role":"assistant","content":"ok"}}],"tool_signals":{"entropy":0.1}}"#).unwrap();
+        let outcome = acc.finish().unwrap();
+        assert_eq!(Value::Object(outcome.metadata), json!({"tool_signals": {"entropy": 0.1}}));
     }
 
     #[test]

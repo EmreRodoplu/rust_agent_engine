@@ -315,6 +315,8 @@ def test_declared_return_types_are_what_the_methods_return(tmp_path):
         assert registered is echo  # `-> _ToolFunc`: the very same callable
         results["Agent.register_tool"] = registered
         results["Agent.add_rag_tool"] = agent.add_rag_tool(rag, "c", 2)
+        results["Agent.set_tool_guard"] = agent.set_tool_guard(None)
+        results["Agent.set_trace_callback"] = agent.set_trace_callback(None)
         llm.script = [[{"content": "hello"}]]
         results["Agent.run"] = agent.run("hi", "s1", None, 4096, 3)
         results["Agent.get_active_sessions"] = agent.get_active_sessions()
@@ -410,6 +412,15 @@ def _check_scheduler(llm, out):
     assert "[]" in out  # no failed tasks
 
 
+def _check_guard(llm, out):
+    message = llm.tool_messages()[0]
+    assert "NOT executed" in message and "deleting system files is not allowed" in message
+    assert "I cannot delete system files." in out
+    events = [json.loads(line) for line in Path("trace.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in events] == ["llm_response", "guard_decision", "tool_result", "llm_response"]
+    assert events[1]["decision"] == "block"
+
+
 # marker that identifies the example -> (scripted LLM responses, checks)
 README_EXAMPLES = {
     "def add_numbers": ([[tool_call("add_numbers", {"a": 12, "b": 37})], [{"content": "The sum is 49."}]], _check_basic),
@@ -419,6 +430,10 @@ README_EXAMPLES = {
             [{"content": "56 and sunny."}],
         ],
         _check_tools,
+    ),
+    "agent.set_tool_guard(": (
+        [[tool_call("delete_file", {"path": "/etc/hosts"})], [{"content": "I cannot delete system files."}]],
+        _check_guard,
     ),
     "agent.add_rag_tool(": ([[tool_call("search_company_rules", {"search_text": "remote work"})], [{"content": "Two days."}]], _check_rag),
     "rag.load_from_pdf(": ([], _check_ingest),

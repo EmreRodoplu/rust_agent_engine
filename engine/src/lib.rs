@@ -5,4 +5,5 @@ pub mod memory;
 pub mod client;
 pub mod llm;
 pub mod agent;
+pub mod guard;
 pub mod rag;

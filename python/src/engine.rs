@@ -19,6 +19,7 @@ use crate::utils::{build_parameters_schema, check_http_url, log_warning, non_bla
 use crate::tools::{make_validator, PythonTool};
 use crate::memory::PyAgentMemory;
 
+use crate::guard::{PythonToolCallGuard, PythonTraceSink};
 use crate::rag::PyRagEngine;
 use crate::runtime;
 
@@ -481,6 +482,60 @@ impl PyAgent {
         );
 
         Ok(func)
+    }
+
+    /// Installs `guard(request: dict)` as the tool-call guard (None removes it).
+    ///
+    /// It is called for every tool call the model requested, after the response was
+    /// parsed and BEFORE the tool runs, with a dict of session_id, step, call_id,
+    /// tool_name, arguments (a dict when they are valid JSON) and metadata (the
+    /// non-standard top-level fields of the LLM response, e.g. signals added by a
+    /// local inference server; {} when there are none).
+    ///
+    /// Return None or True to run the call; False or a str (the reason) to block it.
+    /// A blocked call is not executed: the model receives a tool result that says so,
+    /// with the reason, and can react. Anything else, or an exception, blocks the call
+    /// (fail closed). Three blocked/failed steps in a row end the run, as for invalid
+    /// tool calls. The guard runs in a worker thread and may take its time (e.g. ask
+    /// the user for confirmation).
+    #[pyo3(signature = (guard))]
+    pub fn set_tool_guard(&mut self, py: Python, guard: Option<Py<PyAny>>) -> PyResult<()> {
+        let guard = match guard {
+            Some(func) if !func.bind(py).is_callable() => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "set_tool_guard expects a callable or None.",
+                ));
+            }
+            Some(func) => Some(Arc::new(PythonToolCallGuard { func: Arc::new(func) })
+                as Arc<dyn rust_agent_engine_core::guard::ToolCallGuard>),
+            None => None,
+        };
+        self.inner.set_tool_call_guard(guard);
+        Ok(())
+    }
+
+    /// Installs `callback(event: dict)` as the trace sink (None removes it).
+    ///
+    /// Every run then reports its steps as dicts with "event" and "session_id":
+    /// "llm_response" (step, request_messages: exactly what was sent, tools: names,
+    /// response: the parsed assistant message, metadata), "guard_decision" (step,
+    /// call_id, tool_name, decision: "allow"/"block", reason) and "tool_result"
+    /// (call_id, is_error, output). Called synchronously during the run: keep it fast
+    /// (e.g. append a JSON line to a file). Exceptions are logged and ignored.
+    #[pyo3(signature = (callback))]
+    pub fn set_trace_callback(&mut self, py: Python, callback: Option<Py<PyAny>>) -> PyResult<()> {
+        let sink = match callback {
+            Some(func) if !func.bind(py).is_callable() => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "set_trace_callback expects a callable or None.",
+                ));
+            }
+            Some(func) => Some(Arc::new(PythonTraceSink { func: Arc::new(func) })
+                as Arc<dyn rust_agent_engine_core::guard::TraceSink>),
+            None => None,
+        };
+        self.inner.set_trace_sink(sink);
+        Ok(())
     }
 
     #[pyo3(signature = (rag_engine, collection, limit=3))]

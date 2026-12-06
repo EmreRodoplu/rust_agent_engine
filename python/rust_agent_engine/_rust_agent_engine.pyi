@@ -385,6 +385,44 @@ class Agent:
         """
         ...
 
+    def set_tool_guard(
+        self,
+        guard: Optional[Callable[[Dict[str, Any]], Any]],
+    ) -> None:
+        """Installs ``guard(request)`` as the tool-call guard (``None`` removes it).
+
+        Called for every tool call the model requested, after the response was
+        parsed and BEFORE the tool runs. ``request`` has ``session_id``, ``step``,
+        ``call_id``, ``tool_name``, ``arguments`` (a dict when they are valid JSON)
+        and ``metadata``: the non-standard top-level fields of the LLM response,
+        e.g. signals added by a local inference server (``{}`` when there are none).
+
+        Return ``None`` or ``True`` to run the call, ``False`` or a ``str`` (the
+        reason) to block it. A blocked call is not executed; the model gets a tool
+        result that says so and can react. Any other value, or an exception, blocks
+        the call (fail closed). Three blocked/failed steps in a row end the run. The
+        guard runs in a worker thread and may take its time. Raises ``TypeError``
+        for a non-callable.
+        """
+        ...
+
+    def set_trace_callback(
+        self,
+        callback: Optional[Callable[[Dict[str, Any]], Any]],
+    ) -> None:
+        """Installs ``callback(event)`` as the trace sink (``None`` removes it).
+
+        Every run reports its steps as dicts with ``event`` and ``session_id``:
+        ``"llm_response"`` (``step``, ``request_messages``: exactly what was sent,
+        ``tools``: names, ``response``: the parsed assistant message, ``metadata``),
+        ``"guard_decision"`` (``step``, ``call_id``, ``tool_name``, ``decision``:
+        ``"allow"``/``"block"``, ``reason``) and ``"tool_result"`` (``call_id``,
+        ``is_error``, ``output``). Called synchronously during the run: keep it
+        fast. Exceptions are logged and ignored. Raises ``TypeError`` for a
+        non-callable.
+        """
+        ...
+
     def get_active_sessions(self) -> List[str]:
         """Session ids known to the memory backend (``RuntimeError`` if it cannot
         be read).

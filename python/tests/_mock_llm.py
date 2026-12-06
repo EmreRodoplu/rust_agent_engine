@@ -3,8 +3,9 @@
 No real LLM, no network beyond 127.0.0.1, no Redis.
 
 ``script`` is a list of responses, consumed one per request. A response is either
-a list of ``delta`` dicts or ``{"delay": s, "chunk_delay": s, "deltas": [...]}``
-to stall before answering / between the streamed deltas. Every request body is
+a list of ``delta`` dicts or ``{"delay": s, "chunk_delay": s, "deltas": [...],
+"metadata": {...}}`` to stall before answering / between the streamed deltas and to
+add non-standard top-level fields (like a local inference server) to the last event. Every request body is
 recorded in ``requests``.
 """
 import json
@@ -36,11 +37,16 @@ class MockLLM:
                 mock.requests.append(json.loads(self.rfile.read(length)))
                 response = mock.script.pop(0) if mock.script else [{"content": "done"}]
                 chunk_delay = 0
+                metadata = {}
                 if isinstance(response, dict):
                     time.sleep(response.get("delay", 0))
                     chunk_delay = response.get("chunk_delay", 0)
+                    metadata = response.get("metadata", {})
                     response = response.get("deltas", [{"content": "done"}])
-                events = [b"data: " + json.dumps({"choices": [{"delta": d}]}).encode() + b"\n\n" for d in response]
+                bodies = [{"choices": [{"delta": d}]} for d in response]
+                if bodies:
+                    bodies[-1].update(metadata)
+                events = [b"data: " + json.dumps(body).encode() + b"\n\n" for body in bodies]
                 events.append(b"data: [DONE]\n\n")
                 try:
                     self.send_response(200)
