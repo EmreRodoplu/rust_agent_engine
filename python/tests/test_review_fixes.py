@@ -44,7 +44,11 @@ def clean(tmp_path, monkeypatch):
 @pytest.mark.parametrize("error", [BrokenPipeError("stdout closed"), KeyboardInterrupt()])
 def test_failing_stream_callback_never_starts_the_tools_of_the_same_response(llm, error):
     """Text and a tool call arrive in ONE burst. The callback fails on the text; the tool call
-    that is already buffered must not run behind the back of the caller."""
+    that is already buffered must not run behind the back of the caller.
+
+    The burst must be ONE send: with separately written events the client sometimes reads
+    the text alone, the abort then drops the request mid-stream and the turn is never stored,
+    which is safe too but not what this test is about (it made the test flaky)."""
     agent = llm.agent()
     executed = []
 
@@ -53,7 +57,8 @@ def test_failing_stream_callback_never_starts_the_tools_of_the_same_response(llm
         return "deleted"
 
     agent.register_tool(delete_everything)
-    llm.script[:] = [[{"content": "Tamam, siliyorum."}, tool_call("delete_everything", {"path": "/data"})]]
+    llm.script[:] = [{"burst": True,
+                      "deltas": [{"content": "Tamam, siliyorum."}, tool_call("delete_everything", {"path": "/data"})]}]
 
     def callback(token):
         raise error

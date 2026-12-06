@@ -3,10 +3,14 @@
 No real LLM, no network beyond 127.0.0.1, no Redis.
 
 ``script`` is a list of responses, consumed one per request. A response is either
-a list of ``delta`` dicts or ``{"delay": s, "chunk_delay": s, "deltas": [...],
+a list of ``delta`` dicts or ``{"delay": s, "chunk_delay": s, "burst": bool, "deltas": [...],
 "metadata": {...}}`` to stall before answering / between the streamed deltas and to
 add non-standard top-level fields (like a local inference server) to the last event. Every request body is
 recorded in ``requests``.
+
+Events are written one by one, so the client may receive them in one read or in several,
+depending on timing. ``"burst": True`` writes the whole body with ONE send, so the client
+receives it in one read (tests of a response that is already fully buffered).
 """
 import json
 import threading
@@ -37,10 +41,12 @@ class MockLLM:
                 mock.requests.append(json.loads(self.rfile.read(length)))
                 response = mock.script.pop(0) if mock.script else [{"content": "done"}]
                 chunk_delay = 0
+                burst = False
                 metadata = {}
                 if isinstance(response, dict):
                     time.sleep(response.get("delay", 0))
                     chunk_delay = response.get("chunk_delay", 0)
+                    burst = response.get("burst", False)
                     metadata = response.get("metadata", {})
                     response = response.get("deltas", [{"content": "done"}])
                 bodies = [{"choices": [{"delta": d}]} for d in response]
@@ -53,6 +59,8 @@ class MockLLM:
                     self.send_header("content-type", "text/event-stream")
                     self.send_header("content-length", str(sum(len(e) for e in events)))
                     self.end_headers()
+                    if burst:
+                        events = [b"".join(events)]
                     for i, event in enumerate(events):
                         if i and chunk_delay:
                             time.sleep(chunk_delay)
