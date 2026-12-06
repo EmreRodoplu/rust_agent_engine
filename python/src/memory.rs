@@ -4,8 +4,7 @@ use rust_agent_engine_core::memory::AgentMemory as RustAgentMemory;
 use rust_agent_engine_core::memory::in_memory::InMemoryHistory;
 use rust_agent_engine_core::memory::redis_memory::RedisHistory;
 
-#[pyclass(name = "AgentMemory")]
-#[derive(Clone)]
+#[pyclass(name = "AgentMemory", module = "rust_agent_engine._rust_agent_engine")]
 pub struct PyAgentMemory {
     pub inner: Arc<dyn RustAgentMemory>,
 }

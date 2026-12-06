@@ -1,0 +1,80 @@
+"""Tiny local OpenAI-compatible (SSE) chat server for the binding tests.
+
+No real LLM, no network beyond 127.0.0.1, no Redis.
+
+``script`` is a list of responses, consumed one per request. A response is either
+a list of ``delta`` dicts or ``{"delay": s, "chunk_delay": s, "deltas": [...]}``
+to stall before answering / between the streamed deltas. Every request body is
+recorded in ``requests``.
+"""
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from rust_agent_engine._rust_agent_engine import Agent, AgentMemory, LLMConfig
+
+
+def tool_call(name, args, call_id="call_0", index=0):
+    """One streamed delta that makes the agent call `name` with `args`."""
+    arguments = args if isinstance(args, str) else json.dumps(args)
+    return {"tool_calls": [{"index": index, "id": call_id, "function": {"name": name, "arguments": arguments}}]}
+
+
+class MockLLM:
+    def __init__(self):
+        self.script = []
+        self.requests = []
+        mock = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("content-length", 0))
+                mock.requests.append(json.loads(self.rfile.read(length)))
+                response = mock.script.pop(0) if mock.script else [{"content": "done"}]
+                chunk_delay = 0
+                if isinstance(response, dict):
+                    time.sleep(response.get("delay", 0))
+                    chunk_delay = response.get("chunk_delay", 0)
+                    response = response.get("deltas", [{"content": "done"}])
+                events = [b"data: " + json.dumps({"choices": [{"delta": d}]}).encode() + b"\n\n" for d in response]
+                events.append(b"data: [DONE]\n\n")
+                try:
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.send_header("content-length", str(sum(len(e) for e in events)))
+                    self.end_headers()
+                    for i, event in enumerate(events):
+                        if i and chunk_delay:
+                            time.sleep(chunk_delay)
+                        self.wfile.write(event)
+                        self.wfile.flush()
+                except OSError:
+                    pass  # the client aborted the request (interrupted run)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1/chat/completions"
+
+    def agent(self, name="A", memory=None):
+        return Agent(name, "SYS", LLMConfig("mock-model", "k", None, self.url), memory or AgentMemory.in_memory())
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    # -- helpers over the recorded requests ---------------------------------
+
+    def tool_schemas(self, request_index=-1):
+        """{tool name: parameters schema} as sent to the LLM."""
+        tools = self.requests[request_index].get("tools") or []
+        return {t["function"]["name"]: t["function"]["parameters"] for t in tools}
+
+    def tool_messages(self, request_index=-1):
+        return [m["content"] for m in self.requests[request_index]["messages"] if m["role"] == "tool"]
+
+    def roles(self, request_index=-1):
+        return [m["role"] for m in self.requests[request_index]["messages"]]

@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::error::Result;
-use crate::memory::{Message, Role};
+use crate::memory::Message;
 
 #[derive(Debug, Clone)]
 pub struct ChatResponse {
@@ -43,31 +43,12 @@ impl LLMProvider for LLMClient {
     ) -> Result<ChatResponse> {
         let raw = self.send_request(messages, tools).await?;
 
-        let content = raw["choices"][0]["message"]["content"]
-            .as_str()
-            .map(|s| s.to_string())
-            .or_else(|| {
-                raw["content"]
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|c| c["text"].as_str())
-                    .map(|s| s.to_string())
-            });
-
-        let tool_calls_val = &raw["choices"][0]["message"]["tool_calls"];
-        let tool_calls = if tool_calls_val.is_null() {
-            None
-        } else {
-            Some(tool_calls_val.clone())
-        };
+        // Provider-aware conversion (OpenAI `choices[0].message` / Anthropic content
+        // blocks incl. `tool_use` -> internal tool_calls).
+        let message = self.parse_chat_response(&raw)?;
 
         Ok(ChatResponse {
-            message: Message {
-                role: Role::Assistant,
-                content,
-                tool_calls,
-                tool_call_id: None,
-            },
+            message,
             raw: Some(raw),
         })
     }
