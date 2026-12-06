@@ -5,7 +5,7 @@ build-backend = "maturin"
 
 [project]
 name = "rust-agent-engine"
-version = "0.2.7"
+version = "0.3.0"
 description = "High-performance autonomous agent engine powered by Rust and Python."
 authors = [
     {name = "Emre Rodoplu", email = "emrerodoplu3@gmail.com"}
