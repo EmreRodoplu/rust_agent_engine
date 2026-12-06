@@ -19,7 +19,7 @@ use crate::utils::{build_parameters_schema, check_http_url, log_warning, non_bla
 use crate::tools::{make_validator, PythonTool};
 use crate::memory::PyAgentMemory;
 
-use crate::guard::{PythonToolCallGuard, PythonTraceSink};
+use crate::guard::{PythonToolCallConfirmer, PythonToolCallGuard, PythonTraceSink};
 use crate::rag::PyRagEngine;
 use crate::runtime;
 
@@ -492,12 +492,14 @@ impl PyAgent {
     /// non-standard top-level fields of the LLM response, e.g. signals added by a
     /// local inference server; {} when there are none).
     ///
-    /// Return None or True to run the call; False or a str (the reason) to block it.
-    /// A blocked call is not executed: the model receives a tool result that says so,
-    /// with the reason, and can react. Anything else, or an exception, blocks the call
-    /// (fail closed). Three blocked/failed steps in a row end the run, as for invalid
-    /// tool calls. The guard runs in a worker thread and may take its time (e.g. ask
-    /// the user for confirmation).
+    /// Return None or True to run the call; False or a str (the reason) to block it;
+    /// or a dict {"decision": "allow" | "block" | "confirm", "reason": str}. A blocked
+    /// call is not executed: the model receives a tool result that says so, with the
+    /// reason, and can react. "confirm" hands the call to the confirmation callback
+    /// (see set_confirmation_callback); without one it is blocked. Anything else, or
+    /// an exception, blocks the call (fail closed). Three blocked/failed steps in a row
+    /// end the run, as for invalid tool calls. The guard runs in a worker thread and
+    /// may take its time.
     #[pyo3(signature = (guard))]
     pub fn set_tool_guard(&mut self, py: Python, guard: Option<Py<PyAny>>) -> PyResult<()> {
         let guard = match guard {
@@ -514,12 +516,39 @@ impl PyAgent {
         Ok(())
     }
 
+    /// Installs `callback(request: dict, reason: str)` as the confirmation callback
+    /// (None removes it).
+    ///
+    /// Called for the tool calls the guard answered with {"decision": "confirm"},
+    /// with the same request dict as the guard and the guard's reason; typically it
+    /// asks a human. Return True to run the call. False or None declines it; a str
+    /// declines it with that message, which the model sees (e.g. "use the staging
+    /// database instead"). Anything else, or an exception, declines (fail closed). A
+    /// declined call is handled like a blocked one. Runs in a worker thread and may
+    /// wait as long as the human needs.
+    #[pyo3(signature = (callback))]
+    pub fn set_confirmation_callback(&mut self, py: Python, callback: Option<Py<PyAny>>) -> PyResult<()> {
+        let confirmer = match callback {
+            Some(func) if !func.bind(py).is_callable() => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "set_confirmation_callback expects a callable or None.",
+                ));
+            }
+            Some(func) => Some(Arc::new(PythonToolCallConfirmer { func: Arc::new(func) })
+                as Arc<dyn rust_agent_engine_core::guard::ToolCallConfirmer>),
+            None => None,
+        };
+        self.inner.set_tool_call_confirmer(confirmer);
+        Ok(())
+    }
+
     /// Installs `callback(event: dict)` as the trace sink (None removes it).
     ///
     /// Every run then reports its steps as dicts with "event" and "session_id":
     /// "llm_response" (step, request_messages: exactly what was sent, tools: names,
     /// response: the parsed assistant message, metadata), "guard_decision" (step,
-    /// call_id, tool_name, decision: "allow"/"block", reason) and "tool_result"
+    /// call_id, tool_name, decision: "allow"/"block"/"confirm", reason),
+    /// "confirmation" (step, call_id, tool_name, approved, reason) and "tool_result"
     /// (call_id, is_error, output). Called synchronously during the run: keep it fast
     /// (e.g. append a JSON line to a file). Exceptions are logged and ignored.
     #[pyo3(signature = (callback))]

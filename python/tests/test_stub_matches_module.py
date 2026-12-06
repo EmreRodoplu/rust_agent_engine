@@ -317,6 +317,7 @@ def test_declared_return_types_are_what_the_methods_return(tmp_path):
         results["Agent.add_rag_tool"] = agent.add_rag_tool(rag, "c", 2)
         results["Agent.set_tool_guard"] = agent.set_tool_guard(None)
         results["Agent.set_trace_callback"] = agent.set_trace_callback(None)
+        results["Agent.set_confirmation_callback"] = agent.set_confirmation_callback(None)
         llm.script = [[{"content": "hello"}]]
         results["Agent.run"] = agent.run("hi", "s1", None, 4096, 3)
         results["Agent.get_active_sessions"] = agent.get_active_sessions()
@@ -413,12 +414,17 @@ def _check_scheduler(llm, out):
 
 
 def _check_guard(llm, out):
-    message = llm.tool_messages()[0]
-    assert "NOT executed" in message and "deleting system files is not allowed" in message
-    assert "I cannot delete system files." in out
+    blocked = llm.tool_messages(1)[0]
+    assert "NOT executed" in blocked and "deleting system files is not allowed" in blocked
+    assert "I cannot delete system files." in out and "Deleted." in out
+    assert any("/tmp/cache.txt deleted" in m for m in llm.tool_messages(3))  # confirmed (input() answered "y")
     events = [json.loads(line) for line in Path("trace.jsonl").read_text().splitlines()]
-    assert [e["event"] for e in events] == ["llm_response", "guard_decision", "tool_result", "llm_response"]
+    assert [e["event"] for e in events] == [
+        "llm_response", "guard_decision", "tool_result", "llm_response",
+        "llm_response", "guard_decision", "confirmation", "tool_result", "llm_response",
+    ]
     assert events[1]["decision"] == "block"
+    assert events[5]["decision"] == "confirm" and events[6]["approved"] is True
 
 
 # marker that identifies the example -> (scripted LLM responses, checks)
@@ -432,7 +438,12 @@ README_EXAMPLES = {
         _check_tools,
     ),
     "agent.set_tool_guard(": (
-        [[tool_call("delete_file", {"path": "/etc/hosts"})], [{"content": "I cannot delete system files."}]],
+        [
+            [tool_call("delete_file", {"path": "/etc/hosts"})],
+            [{"content": "I cannot delete system files."}],
+            [tool_call("delete_file", {"path": "/tmp/cache.txt"}, "call_1")],
+            [{"content": "Deleted."}],
+        ],
         _check_guard,
     ),
     "agent.add_rag_tool(": ([[tool_call("search_company_rules", {"search_text": "remote work"})], [{"content": "Two days."}]], _check_rag),
@@ -463,6 +474,9 @@ def test_readme_python_examples_run_as_written(tmp_path, monkeypatch, capsys):
     (tmp_path / "docs" / "hr").mkdir(parents=True)
     (tmp_path / "docs" / "handbook.pdf").write_bytes(_minimal_pdf("Expense reports are due on Friday."))
     (tmp_path / "docs" / "hr" / "handbook.pdf").write_bytes(_minimal_pdf("Expense reports are due on Friday."))
+
+    # The confirmation example asks with input(): answer "y".
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
 
     services = _LocalServices()
     used = set()

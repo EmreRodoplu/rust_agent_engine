@@ -4,6 +4,10 @@
 //!   response was parsed and BEFORE any tool runs. A blocked call is not executed; the
 //!   model receives a tool observation that says so, which keeps the history valid and
 //!   lets the model react (pick another tool, ask the user, answer directly).
+//! * [`ToolCallConfirmer`] is asked when the guard answers
+//!   [`ToolCallDecision::Confirm`]: typically a human approves or declines the call. A
+//!   declined call is handled like a blocked one. Without a confirmer such calls are
+//!   blocked (fail-closed).
 //! * [`TraceSink`] receives one JSON event per step of a run (LLM response, guard
 //!   decision, tool observation), e.g. to export agent traces for offline analysis.
 //!
@@ -36,6 +40,9 @@ pub enum ToolCallDecision {
     Allow,
     /// The call is not executed; the reason is shown to the model.
     Block(String),
+    /// The call runs only if the [`ToolCallConfirmer`] approves it; the reason (why
+    /// confirmation is needed) is passed to the confirmer.
+    Confirm(String),
 }
 
 #[async_trait]
@@ -43,11 +50,27 @@ pub trait ToolCallGuard: Send + Sync {
     async fn check(&self, request: &ToolCallRequest) -> ToolCallDecision;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmationDecision {
+    Approve,
+    /// The call is not executed; the message (may be empty) is shown to the model.
+    Decline(String),
+}
+
+/// Decides about the calls a [`ToolCallGuard`] sent for confirmation. It may take as
+/// long as a human needs; the run waits (a cancelled run still never starts the tool).
+#[async_trait]
+pub trait ToolCallConfirmer: Send + Sync {
+    async fn confirm(&self, request: &ToolCallRequest, reason: &str) -> ConfirmationDecision;
+}
+
 /// Receives trace events, JSON objects with `event` and `session_id`:
 /// * `"llm_response"`: `step`, `request_messages` (exactly what was sent), `tools`
 ///   (names), `response` (the parsed assistant message) and `metadata`,
 /// * `"guard_decision"`: `step`, `call_id`, `tool_name`, `decision` (`"allow"` /
-///   `"block"`) and `reason`,
+///   `"block"` / `"confirm"`) and `reason`,
+/// * `"confirmation"` (after a `"confirm"` decision): `step`, `call_id`, `tool_name`,
+///   `approved` and `reason` (the decline message; also set when no confirmer is installed),
 /// * `"tool_result"`: `call_id`, `is_error` and `output` (also for calls that were
 ///   blocked or aborted and never ran).
 ///

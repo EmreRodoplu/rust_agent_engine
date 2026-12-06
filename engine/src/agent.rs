@@ -7,7 +7,9 @@ use tokio::sync::{OwnedMutexGuard, RwLock};
 
 use crate::client::{LLMClient, LLMConfig};
 use crate::error::{AgentError, Result};
-use crate::guard::{ToolCallDecision, ToolCallGuard, ToolCallRequest, TraceSink};
+use crate::guard::{
+    ConfirmationDecision, ToolCallConfirmer, ToolCallDecision, ToolCallGuard, ToolCallRequest, TraceSink,
+};
 use crate::memory::{sanitize_history, AgentMemory, Message, Role};
 use crate::pool::ToolPool;
 use crate::tools::ToolResult;
@@ -179,6 +181,7 @@ pub struct Agent {
     pub memory: Arc<dyn AgentMemory>,
     session_lock_timeout: Duration,
     tool_call_guard: Option<Arc<dyn ToolCallGuard>>,
+    tool_call_confirmer: Option<Arc<dyn ToolCallConfirmer>>,
     trace_sink: Option<Arc<dyn TraceSink>>,
 }
 
@@ -197,6 +200,7 @@ impl Agent {
             memory,
             session_lock_timeout: DEFAULT_SESSION_LOCK_TIMEOUT,
             tool_call_guard: None,
+            tool_call_confirmer: None,
             trace_sink: None,
         }
     }
@@ -205,6 +209,13 @@ impl Agent {
     /// removes the guard.
     pub fn set_tool_call_guard(&mut self, guard: Option<Arc<dyn ToolCallGuard>>) {
         self.tool_call_guard = guard;
+    }
+
+    /// Asked about the calls the guard sends for confirmation
+    /// ([`ToolCallDecision::Confirm`]). Without one, such calls are blocked. `None`
+    /// removes it.
+    pub fn set_tool_call_confirmer(&mut self, confirmer: Option<Arc<dyn ToolCallConfirmer>>) {
+        self.tool_call_confirmer = confirmer;
     }
 
     /// Receives one JSON event per step of every run (see [`crate::guard::TraceSink`]).
@@ -597,13 +608,13 @@ impl Agent {
         let mut calls = Vec::with_capacity(requested.len());
         for tc in requested {
             match self.check_tool_call(state, &tc).await {
-                ToolCallDecision::Allow => calls.push(tc),
-                ToolCallDecision::Block(reason) => {
+                None => calls.push(tc),
+                Some(why_not) => {
                     let (call_id, name, _) = tool_call_parts(&tc);
                     has_error_in_this_step = true;
                     let result = ToolResult::err(format!(
-                        "ERROR: Tool '{}' was NOT executed: it was blocked by the tool-call guard ({}). Do not repeat the same call; choose another tool, ask the user, or answer without it.",
-                        name, reason
+                        "ERROR: Tool '{}' was NOT executed: {}. Do not repeat the same call; choose another tool, ask the user, or answer without it.",
+                        name, why_not
                     ));
                     self.write_tool_observation(&state.session_id, call_id, result)
                         .await?;
@@ -694,11 +705,10 @@ impl Agent {
         Ok(())
     }
 
-    // No guard: every call is allowed.
-    async fn check_tool_call(&self, state: &AgentState, tc: &Value) -> ToolCallDecision {
-        let Some(guard) = &self.tool_call_guard else {
-            return ToolCallDecision::Allow;
-        };
+    // None: the call may run. Some(why): it must not, and `why` completes the sentence
+    // "Tool 'x' was NOT executed: ..." shown to the model. No guard: every call runs.
+    async fn check_tool_call(&self, state: &AgentState, tc: &Value) -> Option<String> {
+        let guard = self.tool_call_guard.as_ref()?;
         let (call_id, tool_name, arguments) = tool_call_parts(tc);
         let request = ToolCallRequest {
             session_id: state.session_id.clone(),
@@ -712,6 +722,7 @@ impl Agent {
         let (verdict, reason) = match &decision {
             ToolCallDecision::Allow => ("allow", None),
             ToolCallDecision::Block(reason) => ("block", Some(reason.as_str())),
+            ToolCallDecision::Confirm(reason) => ("confirm", Some(reason.as_str())),
         };
         if verdict == "block" {
             tracing::info!(
@@ -731,7 +742,49 @@ impl Agent {
             "decision": verdict,
             "reason": reason,
         }));
-        decision
+        match decision {
+            ToolCallDecision::Allow => None,
+            ToolCallDecision::Block(reason) => Some(format!("it was blocked by the tool-call guard ({})", reason)),
+            ToolCallDecision::Confirm(reason) => self.confirm_tool_call(&request, &reason).await,
+        }
+    }
+
+    async fn confirm_tool_call(&self, request: &ToolCallRequest, reason: &str) -> Option<String> {
+        let (approved, message, why_not) = match &self.tool_call_confirmer {
+            None => {
+                tracing::warn!(
+                    "Agent '{}': the guard asked for confirmation of tool call '{}' ({}) but no confirmer is installed; the call is blocked.",
+                    self.name,
+                    request.tool_name,
+                    request.call_id
+                );
+                let message = "no confirmation handler is installed".to_string();
+                let why_not = format!("it needs the user's confirmation ({}), but {}", reason, message);
+                (false, Some(message), Some(why_not))
+            }
+            Some(confirmer) => match confirmer.confirm(request, reason).await {
+                ConfirmationDecision::Approve => (true, None, None),
+                ConfirmationDecision::Decline(message) => {
+                    let message = message.trim().to_string();
+                    let why_not = if message.is_empty() {
+                        "the user declined it".to_string()
+                    } else {
+                        format!("the user declined it ({})", message)
+                    };
+                    (false, Some(message), Some(why_not))
+                }
+            },
+        };
+        self.trace(json!({
+            "event": "confirmation",
+            "session_id": request.session_id,
+            "step": request.step,
+            "call_id": request.call_id,
+            "tool_name": request.tool_name,
+            "approved": approved,
+            "reason": message,
+        }));
+        why_not
     }
 
     async fn execute_one_tool(
@@ -1034,12 +1087,14 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0, "a blocked tool must never run");
 
         // The guard saw the call together with the server's extra fields only.
-        let seen = guard.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].tool_name, "get_time");
-        assert_eq!(seen[0].call_id, "call_1");
-        assert_eq!(seen[0].step, 0);
-        assert_eq!(seen[0].response_metadata, json!({"tool_signals": {"entropy": 1.7}}));
+        {
+            let seen = guard.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].tool_name, "get_time");
+            assert_eq!(seen[0].call_id, "call_1");
+            assert_eq!(seen[0].step, 0);
+            assert_eq!(seen[0].response_metadata, json!({"tool_signals": {"entropy": 1.7}}));
+        }
 
         // The history stays valid: the tool_calls message is answered by an observation.
         let history = memory.get_history("s").await.unwrap();
@@ -1116,6 +1171,123 @@ mod tests {
         assert_eq!(events[2]["is_error"], json!(false));
         assert_eq!(events[3]["step"], json!(1));
         assert_eq!(events[3]["metadata"], json!({}));
+    }
+
+    // ---------- confirmation (ToolCallDecision::Confirm + ToolCallConfirmer) ----------
+
+    struct ConfirmGuard;
+
+    #[async_trait]
+    impl ToolCallGuard for ConfirmGuard {
+        async fn check(&self, _request: &ToolCallRequest) -> ToolCallDecision {
+            ToolCallDecision::Confirm("changes data".into())
+        }
+    }
+
+    struct RecordingConfirmer {
+        decision: ConfirmationDecision,
+        seen: std::sync::Mutex<Vec<(String, String)>>, // (tool name, reason)
+    }
+
+    #[async_trait]
+    impl ToolCallConfirmer for RecordingConfirmer {
+        async fn confirm(&self, request: &ToolCallRequest, reason: &str) -> ConfirmationDecision {
+            self.seen.lock().unwrap().push((request.tool_name.clone(), reason.to_string()));
+            self.decision.clone()
+        }
+    }
+
+    fn confirming_agent(
+        mock: &MockLlm,
+        memory: Arc<dyn AgentMemory>,
+        confirmer: Option<Arc<RecordingConfirmer>>,
+        calls: Arc<AtomicUsize>,
+    ) -> Agent {
+        let mut agent = agent_for(mock, "SYS", memory);
+        agent
+            .register_tool(Box::new(CountingTool { calls, sleep: Duration::ZERO }))
+            .unwrap();
+        agent.set_tool_call_guard(Some(Arc::new(ConfirmGuard)));
+        if let Some(confirmer) = confirmer {
+            agent.set_tool_call_confirmer(Some(confirmer));
+        }
+        agent
+    }
+
+    #[tokio::test]
+    async fn approved_confirmation_runs_the_tool() {
+        let mock = spawn_mock(vec![tool_call("call_1", "get_time", "{}"), answer("Saat 12:00")]).await;
+        let confirmer = Arc::new(RecordingConfirmer { decision: ConfirmationDecision::Approve, seen: Default::default() });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = confirming_agent(&mock, Arc::new(InMemoryHistory::new()), Some(confirmer.clone()), calls.clone());
+        let sink = Arc::new(VecSink::default());
+        agent.set_trace_sink(Some(sink.clone()));
+
+        let out = agent.run_with_stream("s", "saat kaç?", None, 5).await.unwrap();
+        assert_eq!(out, "Saat 12:00");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*confirmer.seen.lock().unwrap(), vec![("get_time".to_string(), "changes data".to_string())]);
+
+        let events = sink.0.lock().unwrap();
+        let kinds: Vec<&str> = events.iter().map(|e| e["event"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["llm_response", "guard_decision", "confirmation", "tool_result", "llm_response"]);
+        assert_eq!(events[1]["decision"], json!("confirm"));
+        assert_eq!(events[1]["reason"], json!("changes data"));
+        assert_eq!(events[2]["approved"], json!(true));
+        assert_eq!(events[2]["reason"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn declined_confirmation_is_not_executed_and_the_model_is_told_why() {
+        let mock = spawn_mock(vec![tool_call("call_1", "get_time", "{}"), answer("Tamam, çalıştırmadım.")]).await;
+        let memory = Arc::new(InMemoryHistory::new());
+        let confirmer = Arc::new(RecordingConfirmer {
+            decision: ConfirmationDecision::Decline("use the backup instead".into()),
+            seen: Default::default(),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = confirming_agent(&mock, memory.clone(), Some(confirmer), calls.clone());
+
+        let out = agent.run_with_stream("s", "saat kaç?", None, 5).await.unwrap();
+        assert_eq!(out, "Tamam, çalıştırmadım.");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a declined tool must never run");
+        let history = memory.get_history("s").await.unwrap();
+        assert_eq!(
+            roles(&history),
+            vec![Role::System, Role::User, Role::Assistant, Role::Tool, Role::Assistant]
+        );
+        let observation = history[3].content.as_deref().unwrap();
+        assert!(
+            observation.contains("NOT executed")
+                && observation.contains("the user declined it")
+                && observation.contains("use the backup instead"),
+            "{}",
+            observation
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmation_without_a_confirmer_blocks_the_call() {
+        let mock = spawn_mock(vec![tool_call("call_1", "get_time", "{}"), answer("Yapamadım.")]).await;
+        let memory = Arc::new(InMemoryHistory::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = confirming_agent(&mock, memory.clone(), None, calls.clone());
+        let sink = Arc::new(VecSink::default());
+        agent.set_trace_sink(Some(sink.clone()));
+
+        agent.run_with_stream("s", "saat kaç?", None, 5).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "fail-closed: no confirmer, no execution");
+        let history = memory.get_history("s").await.unwrap();
+        let observation = history[3].content.as_deref().unwrap();
+        assert!(
+            observation.contains("NOT executed") && observation.contains("no confirmation handler is installed"),
+            "{}",
+            observation
+        );
+        let events = sink.0.lock().unwrap();
+        let confirmation = events.iter().find(|e| e["event"] == "confirmation").unwrap();
+        assert_eq!(confirmation["approved"], json!(false));
+        assert_eq!(confirmation["reason"], json!("no confirmation handler is installed"));
     }
 
     // ---------- agent loop against the local mock LLM server (client::mock_llm; no network, no Redis) ----------

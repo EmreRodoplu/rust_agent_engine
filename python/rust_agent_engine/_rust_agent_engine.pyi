@@ -398,11 +398,31 @@ class Agent:
         e.g. signals added by a local inference server (``{}`` when there are none).
 
         Return ``None`` or ``True`` to run the call, ``False`` or a ``str`` (the
-        reason) to block it. A blocked call is not executed; the model gets a tool
-        result that says so and can react. Any other value, or an exception, blocks
-        the call (fail closed). Three blocked/failed steps in a row end the run. The
-        guard runs in a worker thread and may take its time. Raises ``TypeError``
-        for a non-callable.
+        reason) to block it, or a dict ``{"decision": "allow" | "block" | "confirm",
+        "reason": str}``. A blocked call is not executed; the model gets a tool
+        result that says so and can react. ``"confirm"`` hands the call to the
+        confirmation callback (see :meth:`set_confirmation_callback`); without one
+        it is blocked. Any other value, or an exception, blocks the call (fail
+        closed). Three blocked/failed steps in a row end the run. The guard runs in
+        a worker thread and may take its time. Raises ``TypeError`` for a
+        non-callable.
+        """
+        ...
+
+    def set_confirmation_callback(
+        self,
+        callback: Optional[Callable[[Dict[str, Any], str], Any]],
+    ) -> None:
+        """Installs ``callback(request, reason)`` as the confirmation callback
+        (``None`` removes it).
+
+        Called for the tool calls the guard answered with ``{"decision":
+        "confirm"}``, with the guard's ``request`` dict and ``reason``; typically it
+        asks a human. Return ``True`` to run the call. ``False`` or ``None``
+        declines it; a ``str`` declines it with that message, which the model sees.
+        Any other value, or an exception, declines (fail closed). A declined call is
+        handled like a blocked one. Runs in a worker thread and may wait as long as
+        needed. Raises ``TypeError`` for a non-callable.
         """
         ...
 
@@ -416,8 +436,9 @@ class Agent:
         ``"llm_response"`` (``step``, ``request_messages``: exactly what was sent,
         ``tools``: names, ``response``: the parsed assistant message, ``metadata``),
         ``"guard_decision"`` (``step``, ``call_id``, ``tool_name``, ``decision``:
-        ``"allow"``/``"block"``, ``reason``) and ``"tool_result"`` (``call_id``,
-        ``is_error``, ``output``). Called synchronously during the run: keep it
+        ``"allow"``/``"block"``/``"confirm"``, ``reason``), ``"confirmation"``
+        (``step``, ``call_id``, ``tool_name``, ``approved``, ``reason``) and
+        ``"tool_result"`` (``call_id``, ``is_error``, ``output``). Called synchronously during the run: keep it
         fast. Exceptions are logged and ignored. Raises ``TypeError`` for a
         non-callable.
         """

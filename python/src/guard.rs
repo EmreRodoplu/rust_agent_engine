@@ -1,10 +1,12 @@
-//! Python callables as the engine's tool-call guard and trace sink (see
+//! Python callables as the engine's tool-call guard, confirmer and trace sink (see
 //! `rust_agent_engine_core::guard`).
 
 use async_trait::async_trait;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyString};
-use rust_agent_engine_core::guard::{ToolCallDecision, ToolCallGuard, ToolCallRequest, TraceSink};
+use pyo3::types::{PyBool, PyDict, PyString};
+use rust_agent_engine_core::guard::{
+    ConfirmationDecision, ToolCallConfirmer, ToolCallDecision, ToolCallGuard, ToolCallRequest, TraceSink,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -25,13 +27,51 @@ fn arguments_value(raw: &Value) -> Value {
     }
 }
 
+// The dict a guard / confirmer receives.
+fn request_payload(request: &ToolCallRequest) -> Value {
+    json!({
+        "session_id": request.session_id,
+        "step": request.step,
+        "call_id": request.call_id,
+        "tool_name": request.tool_name,
+        "arguments": arguments_value(&request.arguments),
+        "metadata": request.response_metadata,
+    })
+}
+
+fn type_name(value: &Bound<'_, PyAny>) -> String {
+    value
+        .get_type()
+        .name()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| "?".to_string())
+}
+
+// {"decision": "allow" | "block" | "confirm", "reason": str}; None for anything else.
+fn decision_from_dict(dict: &Bound<'_, PyDict>) -> Option<ToolCallDecision> {
+    let decision: String = dict.get_item("decision").ok()??.extract().ok()?;
+    let reason = match dict.get_item("reason").ok()? {
+        None => String::new(),
+        Some(r) if r.is_none() => String::new(),
+        Some(r) => r.extract::<String>().ok()?.trim().to_string(),
+    };
+    let or = |default: &str| if reason.is_empty() { default.to_string() } else { reason.clone() };
+    match decision.trim().to_ascii_lowercase().as_str() {
+        "allow" => Some(ToolCallDecision::Allow),
+        "block" => Some(ToolCallDecision::Block(or("rejected by the guard"))),
+        "confirm" => Some(ToolCallDecision::Confirm(or("the guard asked for confirmation"))),
+        _ => None,
+    }
+}
+
 pub struct PythonToolCallGuard {
     pub func: Arc<Py<PyAny>>,
 }
 
 impl PythonToolCallGuard {
     // Return value convention: None / True -> allow; False -> block; str -> block with
-    // that reason. Anything else, and any exception, blocks (fail closed).
+    // that reason; {"decision": "allow" | "block" | "confirm", "reason": str}. Anything
+    // else, and any exception, blocks (fail closed).
     fn decide(py: Python<'_>, func: &Bound<'_, PyAny>, request: &Value) -> ToolCallDecision {
         let outcome = to_python(py, request).and_then(|req| func.call1((req,)));
         match outcome {
@@ -53,16 +93,14 @@ impl PythonToolCallGuard {
                 })
             }
             Ok(result) => {
-                let type_name = result
-                    .get_type()
-                    .name()
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|_| "?".to_string());
+                if let Some(decision) = result.cast::<PyDict>().ok().and_then(decision_from_dict) {
+                    return decision;
+                }
                 log_warning(
                     py,
                     &format!(
-                        "The tool-call guard returned a {} (expected None, a bool or a str); the call is blocked.",
-                        type_name
+                        "The tool-call guard returned an invalid {} (expected None, a bool, a str or a dict with \"decision\": \"allow\" / \"block\" / \"confirm\"); the call is blocked.",
+                        type_name(&result)
                     ),
                 );
                 ToolCallDecision::Block("the guard returned an invalid value".to_string())
@@ -81,14 +119,7 @@ impl PythonToolCallGuard {
 #[async_trait]
 impl ToolCallGuard for PythonToolCallGuard {
     async fn check(&self, request: &ToolCallRequest) -> ToolCallDecision {
-        let payload = json!({
-            "session_id": request.session_id,
-            "step": request.step,
-            "call_id": request.call_id,
-            "tool_name": request.tool_name,
-            "arguments": arguments_value(&request.arguments),
-            "metadata": request.response_metadata,
-        });
+        let payload = request_payload(request);
         let func = self.func.clone();
         // A guard may do real work (e.g. ask a model, prompt the user): never on a runtime worker.
         let decision = tokio::task::spawn_blocking(move || {
@@ -99,6 +130,64 @@ impl ToolCallGuard for PythonToolCallGuard {
         })
         .await;
         decision.unwrap_or_else(|_| ToolCallDecision::Block("the guard panicked".to_string()))
+    }
+}
+
+pub struct PythonToolCallConfirmer {
+    pub func: Arc<Py<PyAny>>,
+}
+
+impl PythonToolCallConfirmer {
+    // Approval must be explicit: True approves; False / None decline; a str declines with
+    // that message for the model. Anything else, and any exception, declines.
+    fn decide(py: Python<'_>, func: &Bound<'_, PyAny>, request: &Value, reason: &str) -> ConfirmationDecision {
+        let outcome = to_python(py, request).and_then(|req| func.call1((req, reason)));
+        match outcome {
+            Ok(result) if result.is_instance_of::<PyBool>() && result.is_truthy().unwrap_or(false) => {
+                ConfirmationDecision::Approve
+            }
+            Ok(result) if result.is_none() || result.is_instance_of::<PyBool>() => {
+                ConfirmationDecision::Decline(String::new())
+            }
+            Ok(result) if result.is_instance_of::<PyString>() => {
+                ConfirmationDecision::Decline(result.extract::<String>().unwrap_or_default())
+            }
+            Ok(result) => {
+                log_warning(
+                    py,
+                    &format!(
+                        "The confirmation callback returned a {} (expected a bool, None or a str); the call is declined.",
+                        type_name(&result)
+                    ),
+                );
+                ConfirmationDecision::Decline("the confirmation handler returned an invalid value".to_string())
+            }
+            Err(error) => {
+                log_warning(
+                    py,
+                    &format!("The confirmation callback raised {}; the call is declined.", error),
+                );
+                ConfirmationDecision::Decline("the confirmation handler failed".to_string())
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ToolCallConfirmer for PythonToolCallConfirmer {
+    async fn confirm(&self, request: &ToolCallRequest, reason: &str) -> ConfirmationDecision {
+        let payload = request_payload(request);
+        let reason = reason.to_string();
+        let func = self.func.clone();
+        // Usually waits for a human (input(), a GUI, a chat message): never on a runtime worker.
+        let decision = tokio::task::spawn_blocking(move || {
+            let Some(_python_call) = crate::lifecycle::enter() else {
+                return ConfirmationDecision::Decline("the Python interpreter is shutting down".to_string());
+            };
+            Python::attach(|py| Self::decide(py, func.bind(py), &payload, &reason))
+        })
+        .await;
+        decision.unwrap_or_else(|_| ConfirmationDecision::Decline("the confirmation handler panicked".to_string()))
     }
 }
 

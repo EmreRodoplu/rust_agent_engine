@@ -135,9 +135,9 @@ This is one of the main strengths of the library: your Python code can become ca
 - Tool names must match `^[a-zA-Z0-9_-]{1,64}$`. `timeout` is in seconds (default 30); `concurrency_safe=False` runs a tool one call at a time.
 - Register tools before the first `run()`; registering while a run of the same agent is in progress raises `RuntimeError`.
 
-### Tool-call guard and tracing
+### Tool-call guard, confirmation and tracing
 
-A guard sees every tool call the model requested **before** it runs and can block it; a trace callback receives every step of a run (exactly what was sent to the model, its answer, guard decisions, tool results), e.g. to export agent traces for later analysis.
+A guard sees every tool call the model requested **before** it runs and can allow it, block it or ask a human to confirm it; a trace callback receives every step of a run (exactly what was sent to the model, its answer, guard decisions, tool results), e.g. to export agent traces for later analysis.
 
 ```python
 import json
@@ -157,25 +157,34 @@ def delete_file(path: str) -> str:
     return f"{path} deleted"
 
 def guard(request: dict):
-    if request["arguments"].get("path", "").startswith("/etc"):
+    path = request["arguments"].get("path", "")
+    if path.startswith("/etc"):
         return "deleting system files is not allowed"  # a str blocks the call
     # Non-standard fields of the LLM response, e.g. signals of a local inference server.
     entropy = request["metadata"].get("tool_signals", {}).get("entropy", 0.0)
     if entropy > 1.0:
         return f"the model is unsure about this tool choice (entropy {entropy:.2f})"
-    return None  # None / True runs the call
+    return {"decision": "confirm", "reason": f"deletes {path}"}  # ask a human first
+
+def confirm(request: dict, reason: str):
+    if input(f"{request['tool_name']} ({reason}). Run it? [y/N] ").strip().lower() == "y":
+        return True  # runs the call
+    return "the user said no"  # False / None / a str (shown to the model) declines it
 
 agent.set_tool_guard(guard)
+agent.set_confirmation_callback(confirm)
 
 with open("trace.jsonl", "a") as trace:
     agent.set_trace_callback(lambda event: trace.write(json.dumps(event) + "\n"))
     print(agent.run(user_input="Delete /etc/hosts", session_id="demo"))
+    print(agent.run(user_input="Delete /tmp/cache.txt", session_id="demo"))
     agent.set_trace_callback(None)
 ```
 
-- The guard gets `session_id`, `step`, `call_id`, `tool_name`, `arguments` (a dict) and `metadata` (`{}` unless the server added extra top-level fields to its response). Return `None`/`True` to run the call, `False` or a reason (`str`) to block it; any other value or an exception blocks it too (fail closed).
-- A blocked call is not executed: the model receives a tool result with the reason and can choose another tool or answer directly. Three blocked steps in a row end the run.
-- Trace events: `llm_response`, `guard_decision` and `tool_result` (see the docstring of `set_trace_callback`). The callback runs synchronously during the run, so keep it fast.
+- The guard gets `session_id`, `step`, `call_id`, `tool_name`, `arguments` (a dict) and `metadata` (`{}` unless the server added extra top-level fields to its response). Return `None`/`True` to run the call, `False` or a reason (`str`) to block it, or a dict `{"decision": "allow" | "block" | "confirm", "reason": ...}`; any other value or an exception blocks it too (fail closed).
+- `"confirm"` hands the call to the confirmation callback (`request`, `reason`). Approval must be explicit: only `True` runs the call; `False`, `None`, an exception or a `str` (a message for the model) decline it. Without a confirmation callback such calls are blocked. Both callbacks run in a worker thread and may take their time (e.g. wait for a human).
+- A blocked or declined call is not executed: the model receives a tool result with the reason and can choose another tool or answer directly. Three blocked steps in a row end the run.
+- Trace events: `llm_response`, `guard_decision`, `confirmation` and `tool_result` (see the docstring of `set_trace_callback`). The callback runs synchronously during the run, so keep it fast.
 
 ### RAG example
 
